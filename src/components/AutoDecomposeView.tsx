@@ -9,6 +9,7 @@ interface CompletedModel {
 }
 
 interface Props {
+  serverOnline: boolean;
   hasServerKey: boolean;
   onCompleted: (model: CompletedModel) => void;
   onBackToStage: () => void;
@@ -16,6 +17,8 @@ interface Props {
 
 interface ProgressEvent {
   stage: string;
+  layerId?: string;
+  status?: string;
   completed?: number;
   total?: number;
   message?: string;
@@ -27,15 +30,45 @@ interface ProgressEvent {
   error?: string;
 }
 
-export function AutoDecomposeView({ hasServerKey, onCompleted, onBackToStage }: Props) {
+const LAYER_ITEMS = [
+  { id: 'master_front', label: '正面基准图' },
+  { id: 'face_base', label: '无耳干净脸模' },
+  { id: 'body_inner', label: '内搭躯干与腿' },
+  { id: 'outerwear', label: '外套主体' },
+  { id: 'arms_sleeves', label: '双臂与袖子' },
+  { id: 'back_hair', label: '后发轮廓' },
+  { id: 'hair_bangs', label: '前刘海发冠' },
+  { id: 'hair_sides', label: '左右侧发' },
+  { id: 'headgear', label: '头饰与兽耳' },
+  { id: 'ears_human', label: '人耳与耳环' },
+  { id: 'accessories_back', label: '后置尾巴/武器' },
+  { id: 'accessories_front', label: '前置挎包挂件' },
+  { id: 'features_neutral', label: '中性五官层' },
+  { id: 'eyes_iris_only', label: '完整椭圆虹膜' },
+  { id: 'expr_alt', label: '闭眼与张口' },
+  { id: 'mouth_pout', label: 'O/U 嘟嘴圆唇' },
+  { id: 'eyes_starry', label: '星星眼星芒' },
+  { id: 'process_rig', label: '2K 抠像拆件' },
+] as const;
+
+type LayerStatus = 'pending' | 'running' | 'retrying' | 'done';
+
+export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onBackToStage }: Props) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string>('');
-  const [modelName, setModelName] = useState<string>('Untitled Character');
+  const [fileMeta, setFileMeta] = useState<string>('');
+  const [dragOver, setDragOver] = useState(false);
+
+  const [modelName, setModelName] = useState<string>('');
   const [apiKey, setApiKey] = useState<string>(() => sessionStorage.getItem('nb3_api_key') || '');
-  const [alreadyFront, setAlreadyFront] = useState<boolean>(false);
+  const [alreadyFront, setAlreadyFront] = useState<boolean>(true);
 
   const [running, setRunning] = useState(false);
-  const [progress, setProgress] = useState({ completed: 0, total: 18 });
+  const [progress, setProgress] = useState<{ completed: number; total: number }>({
+    completed: 0,
+    total: LAYER_ITEMS.length,
+  });
+  const [layerStatuses, setLayerStatuses] = useState<Record<string, LayerStatus>>({});
   const [logs, setLogs] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [doneResult, setDoneResult] = useState<CompletedModel | null>(null);
@@ -44,9 +77,16 @@ export function AutoDecomposeView({ hasServerKey, onCompleted, onBackToStage }: 
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        setPreviewUrl(reader.result);
+        const dataUrl = reader.result;
+        setPreviewUrl(dataUrl);
         const base = file.name.replace(/\.[^.]+$/, '');
-        if (base) setModelName(base);
+        if (base && !modelName) setModelName(base);
+
+        const im = new Image();
+        im.onload = () => {
+          setFileMeta(`${file.name} · ${im.naturalWidth}×${im.naturalHeight}px · ${(file.size / 1024).toFixed(0)} KB`);
+        };
+        im.src = dataUrl;
       }
     };
     reader.readAsDataURL(file);
@@ -54,11 +94,11 @@ export function AutoDecomposeView({ hasServerKey, onCompleted, onBackToStage }: 
 
   const handleStart = async () => {
     if (!previewUrl) {
-      setError('Select a front-facing character image first.');
+      setError('请先上传一张角色正面立绘。');
       return;
     }
     if (!hasServerKey && !apiKey.trim()) {
-      setError('Enter Nano Banana 3 API Key (or start server with NB3_API_KEY env).');
+      setError('请填写 Nano Banana 3 API Key（或启动服务端时配置 NB3_API_KEY 环境变量）。');
       return;
     }
     if (apiKey.trim()) {
@@ -68,8 +108,9 @@ export function AutoDecomposeView({ hasServerKey, onCompleted, onBackToStage }: 
     setRunning(true);
     setError(null);
     setDoneResult(null);
-    setLogs(['Submitting auto-decomposition job...']);
-    setProgress({ completed: 0, total: 18 });
+    setLayerStatuses({ master_front: 'running' });
+    setLogs(['已提交任务，正在调用 Nano Banana 3...']);
+    setProgress({ completed: 0, total: LAYER_ITEMS.length });
 
     try {
       const res = await fetch('/api/decompose', {
@@ -78,7 +119,7 @@ export function AutoDecomposeView({ hasServerKey, onCompleted, onBackToStage }: 
         body: JSON.stringify({
           imageDataUrl: previewUrl,
           apiKey: apiKey.trim() || undefined,
-          modelName: modelName.trim() || 'Untitled Character',
+          modelName: modelName.trim() || '自定义角色',
           alreadyFront,
         }),
       });
@@ -91,15 +132,19 @@ export function AutoDecomposeView({ hasServerKey, onCompleted, onBackToStage }: 
         if (typeof ev.completed === 'number' && typeof ev.total === 'number') {
           setProgress({ completed: ev.completed, total: ev.total });
         }
+        if (ev.layerId && (ev.status === 'running' || ev.status === 'retrying' || ev.status === 'done')) {
+          setLayerStatuses((prev) => ({ ...prev, [ev.layerId!]: ev.status as LayerStatus }));
+        }
         if (ev.message) {
-          setLogs((prev) => [...prev.slice(-40), ev.message!]);
+          setLogs((prev) => [...prev.slice(-50), ev.message!]);
         }
         if (ev.stage === 'complete' && ev.rigUrl && ev.jobId) {
           es.close();
           setRunning(false);
+          setLayerStatuses((prev) => ({ ...prev, process_rig: 'done' }));
           const result: CompletedModel = {
             id: ev.jobId,
-            name: ev.modelName || modelName,
+            name: ev.modelName || modelName || '自定义角色',
             rigUrl: ev.rigUrl,
             partCount: ev.partCount ?? 0,
             zipUrl: ev.zipUrl || `/api/models/${ev.jobId}/zip`,
@@ -109,212 +154,317 @@ export function AutoDecomposeView({ hasServerKey, onCompleted, onBackToStage }: 
         } else if (ev.stage === 'error') {
           es.close();
           setRunning(false);
-          setError(ev.error || 'Decomposition failed.');
+          setError(ev.error || '拆件任务执行失败');
         }
       };
       es.onerror = () => {
         es.close();
         setRunning(false);
-        setError('Connection to local server lost. Start with `npm run studio`.');
+        setError('与本地后端的连接中断，请确认已运行 `npm run studio`。');
       };
     } catch (err) {
       setRunning(false);
       setError(
         err instanceof Error
-          ? `${err.message} (Run \`npm run studio\` locally to enable the NB3 backend)`
+          ? err.message
           : String(err)
       );
     }
   };
 
-  const ratio = Math.min(1, progress.completed / Math.max(1, progress.total));
+  const pct = Math.min(100, Math.round((progress.completed / Math.max(1, progress.total)) * 100));
 
   return (
-    <div
-      className="w-full h-full bg-paper overflow-y-auto mask-rail view-enter"
-      style={{
-        paddingTop: 'calc(var(--pad) + 46px)',
-        paddingBottom: 'var(--pad)',
-        paddingLeft: 'calc(var(--pad) + var(--side) + 48px)',
-        paddingRight: 'var(--pad)',
-      }}
-    >
-      <div className="max-w-4xl grid grid-cols-1 md:grid-cols-12 gap-10">
-        {/* Left column: Image Upload Frame (bounded cleanly within viewport height) */}
-        <div className="md:col-span-5">
-          <div className="flex items-baseline justify-between mb-3">
-            <span className="text-[var(--grey)]">Input Reference</span>
-            <span className="num text-[10px] text-[var(--grey)]">3:4 · PNG / JPG</span>
-          </div>
-
-          <div
-            onClick={() => !running && fileInputRef.current?.click()}
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault();
-              if (running) return;
-              const f = e.dataTransfer.files?.[0];
-              if (f) handleFile(f);
-            }}
-            className="w-full max-w-[320px] aspect-[3/4] max-h-[430px] bg-[var(--soft)] border border-[var(--line)] hover:border-[var(--ink)] transition-colors duration-300 flex items-center justify-center p-6 cursor-pointer overflow-hidden"
-          >
-            {previewUrl ? (
-              <img src={previewUrl} alt="Reference" className="max-w-full max-h-full object-contain" />
-            ) : (
-              <div className="text-center space-y-3">
-                <div className="text-[var(--ink)]">Drop or select image</div>
-                <div className="cjk-body !text-center">
-                  上传任意正面立绘或角色设定图
-                </div>
-              </div>
-            )}
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleFile(f);
-              }}
-            />
-          </div>
+    <div className="w-full h-full bg-paper overflow-y-auto view-enter">
+      {/* Top Header */}
+      <header className="px-6 py-4 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-[14px] font-bold text-[var(--ink)]">上传立绘 · 自动拆分 Live2D 部件</h2>
+          <p className="text-[11px] text-[var(--grey)] mt-0.5">
+            支持任意角色正面图或动态立绘，自动调用 Nano Banana 3 生成像素锁定部件并完成 2K 抠像拆分
+          </p>
         </div>
 
-        {/* Right column: Swiss 2-col Editorial Metadata & Controls */}
-        <div className="md:col-span-7 flex flex-col justify-between md:border-l md:border-[var(--line)] md:pl-9">
-          <div className="space-y-8">
-            <div>
-              <div className="text-[var(--ink)] font-bold mb-2">
-                Nano Banana 3 Auto-Decomposition
+        <div className="flex items-center gap-3">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--line)] text-[11px] text-[var(--grey)]">
+            <span
+              className="w-2 h-2 inline-block"
+              style={{ backgroundColor: serverOnline ? '#111111' : '#b4b5bc' }}
+            />
+            {serverOnline ? '本地拆件后端已连接' : '仅前端预览（需运行 npm run studio）'}
+          </span>
+          <button
+            onClick={onBackToStage}
+            disabled={running}
+            className="h-8 px-3 border border-[var(--line)] text-[12px] text-[var(--ink)] hover:border-[var(--ink)] disabled:opacity-40 cursor-pointer"
+          >
+            返回舞台
+          </button>
+        </div>
+      </header>
+
+      <div className="max-w-5xl mx-auto p-6 space-y-6">
+        {/* Step indicator bar */}
+        <div className="grid grid-cols-3 border border-[var(--line)] text-[12px]">
+          {[
+            ['01', '上传角色立绘', '选择正面图或设定图'],
+            ['02', 'NB3 像素锁定拆层', '16 组隔离 + 自动防放大重试'],
+            ['03', '2K 抠像与自动绑定', '生成 40+ 部件并载入舞台'],
+          ].map(([num, title, desc], idx) => (
+            <div
+              key={num}
+              className={`px-4 py-3 ${idx > 0 ? 'border-l border-[var(--line)]' : ''} ${
+                (idx === 0 && !running && !doneResult) ||
+                (idx === 1 && running) ||
+                (idx === 2 && Boolean(doneResult))
+                  ? 'bg-[var(--soft)]'
+                  : 'bg-paper'
+              }`}
+            >
+              <div className="flex items-baseline gap-2">
+                <span className="num text-[11px] font-bold text-[var(--ink)]">{num}</span>
+                <span className="font-medium text-[var(--ink)]">{title}</span>
               </div>
-              <p className="cjk-body">
-                上传角色正面立绘后，系统将自动执行纯品红正交抠像基准归一化、16 组像素锁定隔离与遮挡补全（含防放大自动重试及 4 req/min 节流）、以及 2K 级反混色自动地标拆件，生成 35–45 个独立 RGBA 部件并直接载入 WebGL2 画布。
-              </p>
+              <div className="text-[11px] text-[var(--grey)] mt-0.5">{desc}</div>
+            </div>
+          ))}
+        </div>
+
+        {!serverOnline && (
+          <div className="p-4 border border-[var(--ink)] bg-[var(--soft)] text-[12px] space-y-1.5">
+            <div className="font-bold text-[var(--ink)]">当前为纯静态前端模式，启动本地拆件后端即可一键上传拆分：</div>
+            <div className="text-[var(--grey)]">
+              在终端执行：<code className="px-1.5 py-0.5 bg-paper border border-[var(--line)] text-[var(--ink)]">NB3_API_KEY="你的Key" npm run studio</code>，然后刷新本页面。
+            </div>
+          </div>
+        )}
+
+        {/* Main 2-column form */}
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
+          {/* Left: Dropzone */}
+          <div className="md:col-span-5 flex flex-col">
+            <div className="flex items-baseline justify-between mb-2 text-[12px]">
+              <span className="font-medium text-[var(--ink)]">角色立绘图片</span>
+              {previewUrl && !running && (
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  className="text-[11px] text-[var(--grey)] hover:text-[var(--ink)] underline cursor-pointer"
+                >
+                  更换图片
+                </button>
+              )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-6">
+            <div
+              onClick={() => !running && fileInputRef.current?.click()}
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!running) setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                if (running) return;
+                const f = e.dataTransfer.files?.[0];
+                if (f) handleFile(f);
+              }}
+              className={`w-full aspect-[3/4] max-h-[420px] border flex flex-col items-center justify-center p-5 cursor-pointer transition-colors overflow-hidden ${
+                dragOver
+                  ? 'border-[var(--ink)] bg-[var(--soft-hover)]'
+                  : 'border-dashed border-[var(--line-strong)] bg-[var(--soft)] hover:border-[var(--ink)]'
+              }`}
+            >
+              {previewUrl ? (
+                <img src={previewUrl} alt="Uploaded preview" className="max-w-full max-h-full object-contain" />
+              ) : (
+                <div className="text-center space-y-2.5">
+                  <div className="w-10 h-10 mx-auto border border-[var(--line-strong)] bg-paper flex items-center justify-center text-[18px] text-[var(--ink)]">
+                    +
+                  </div>
+                  <div className="text-[13px] font-medium text-[var(--ink)]">点击选择或拖拽角色图到此处</div>
+                  <div className="text-[11px] text-[var(--grey)]">支持 PNG / JPG / WebP（推荐清晰正面图）</div>
+                </div>
+              )}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleFile(f);
+                }}
+              />
+            </div>
+
+            {fileMeta && (
+              <div className="mt-2 text-[11px] text-[var(--grey)] num truncate">{fileMeta}</div>
+            )}
+          </div>
+
+          {/* Right: Parameters & Start Action */}
+          <div className="md:col-span-7 flex flex-col justify-between border border-[var(--line)] p-5 bg-paper space-y-5">
+            <div className="space-y-4">
               <div>
-                <label className="block text-[var(--grey)] mb-2">Character Name</label>
+                <label className="block text-[12px] font-medium text-[var(--ink)] mb-1.5">角色名称</label>
                 <input
                   type="text"
                   value={modelName}
                   disabled={running}
+                  placeholder="例如：银发巫女 / 机能猫娘"
                   onChange={(e) => setModelName(e.target.value)}
-                  className="w-full pb-2 border-b border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[var(--ink)] transition-colors"
+                  className="w-full h-9 px-3 bg-[var(--soft)] border border-[var(--line)] focus:border-[var(--ink)] focus:bg-paper focus:outline-none text-[13px]"
                 />
               </div>
 
               <div>
-                <label className="block text-[var(--grey)] mb-2">
-                  API Key {hasServerKey ? '(Server env ready)' : '(Session only)'}
+                <label className="block text-[12px] font-medium text-[var(--ink)] mb-1.5">
+                  Nano Banana 3 API Key
+                  {hasServerKey && <span className="ml-2 text-[11px] font-normal text-[var(--grey)]">（服务端环境变量已配置，可留空）</span>}
                 </label>
                 <input
                   type="password"
                   value={apiKey}
                   disabled={running}
-                  placeholder={hasServerKey ? 'Optional — using NB3_API_KEY' : 'Bearer Token'}
+                  placeholder={hasServerKey ? '留空将直接使用服务端 NB3_API_KEY' : '输入 Bearer Token（仅缓存在当前浏览器会话）'}
                   onChange={(e) => setApiKey(e.target.value)}
-                  className="w-full pb-2 border-b border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[var(--ink)] transition-colors"
+                  className="w-full h-9 px-3 bg-[var(--soft)] border border-[var(--line)] focus:border-[var(--ink)] focus:bg-paper focus:outline-none text-[13px]"
                 />
               </div>
 
               <div>
-                <div className="text-[var(--grey)] mb-2">Input Pose Mode</div>
-                <div className="flex items-center gap-5 pt-1">
-                  <button
-                    type="button"
-                    disabled={running}
-                    onClick={() => setAlreadyFront(false)}
-                    className={`ed-toggle ${!alreadyFront ? 'is-active' : ''}`}
-                  >
-                    Normalize to A-Pose
-                  </button>
+                <div className="text-[12px] font-medium text-[var(--ink)] mb-1.5">输入图片姿态</div>
+                <div className="grid grid-cols-2 border border-[var(--line)]">
                   <button
                     type="button"
                     disabled={running}
                     onClick={() => setAlreadyFront(true)}
-                    className={`ed-toggle ${alreadyFront ? 'is-active' : ''}`}
+                    className={`p-3 text-left cursor-pointer transition-colors ${
+                      alreadyFront
+                        ? 'bg-[var(--ink)] text-white'
+                        : 'bg-paper text-[var(--grey)] hover:bg-[var(--soft)] hover:text-[var(--ink)]'
+                    }`}
                   >
-                    Already Front
+                    <div className="text-[12px] font-medium">已是正面站姿</div>
+                    <div className="text-[10px] opacity-75 mt-0.5">保留原姿，仅做纯品红背景归一化</div>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => setAlreadyFront(false)}
+                    className={`p-3 text-left border-l border-[var(--line)] cursor-pointer transition-colors ${
+                      !alreadyFront
+                        ? 'bg-[var(--ink)] text-white'
+                        : 'bg-paper text-[var(--grey)] hover:bg-[var(--soft)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    <div className="text-[12px] font-medium">动态/斜视角立绘</div>
+                    <div className="text-[10px] opacity-75 mt-0.5">先自动规范化为对称正面 A-pose</div>
                   </button>
                 </div>
               </div>
 
-              <div>
-                <div className="text-[var(--grey)] mb-2">Pipeline</div>
-                <div className="text-[var(--ink)] num pt-1">16 NB3 Layers → ~40 RGBA Parts</div>
-              </div>
-            </div>
-
-            {/* Action links */}
-            <div className="flex items-center gap-8 pt-2 border-t border-[var(--line)]">
-              <button
-                onClick={handleStart}
-                disabled={running || !previewUrl}
-                className="text-[var(--ink)] font-bold hover:italic disabled:text-[var(--grey)] disabled:cursor-not-allowed cursor-pointer transition-colors"
-              >
-                {running ? 'Decomposing...' : 'Start Auto-Decompose →'}
-              </button>
+              {error && (
+                <div className="p-3 border border-[var(--ink)] bg-[var(--soft)] text-[12px] text-[var(--ink)]">
+                  {error}
+                </div>
+              )}
 
               {doneResult && (
-                <>
-                  <a href={doneResult.zipUrl} className="ed-toggle text-[var(--ink)] hover:italic">
-                    Download ZIP ({doneResult.partCount} parts)
-                  </a>
-                  <button onClick={onBackToStage} className="ed-toggle text-[var(--ink)] italic">
-                    Open in Stage
-                  </button>
-                </>
-              )}
-
-              {!doneResult && (
-                <button onClick={onBackToStage} disabled={running} className="ed-toggle">
-                  Back to Stage
-                </button>
+                <div className="p-4 border border-[var(--ink)] bg-[var(--soft)] flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-[12px]">
+                    <div className="font-bold text-[var(--ink)]">拆件完成：{doneResult.name}</div>
+                    <div className="text-[var(--grey)] num mt-0.5">共导出 {doneResult.partCount} 个独立 RGBA 部件，已自动载入模型库</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <a
+                      href={doneResult.zipUrl}
+                      className="h-8 px-3 border border-[var(--ink)] bg-paper text-[12px] font-medium inline-flex items-center hover:bg-[var(--ink)] hover:text-white transition-colors"
+                    >
+                      下载 ZIP
+                    </a>
+                    <button
+                      onClick={onBackToStage}
+                      className="h-8 px-3.5 bg-[var(--ink)] text-white text-[12px] font-medium hover:opacity-85 cursor-pointer"
+                    >
+                      立即在舞台预览 →
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
 
-            {error && (
-              <div className="border-l border-[var(--ink)] pl-3 text-[11px] text-[var(--ink)] leading-relaxed">
-                {error}
-              </div>
-            )}
-
-            {/* Hairline 1px Progress Bar & Tabular Log Stream */}
-            {(running || logs.length > 0) && (
-              <div className="space-y-3 pt-2">
-                <div className="flex items-baseline justify-between text-[11px]">
-                  <span className="text-[var(--grey)]">Progress</span>
-                  <span className="num text-[var(--ink)]">
-                    {String(progress.completed).padStart(2, '0')}/{String(progress.total).padStart(2, '0')}
-                  </span>
-                </div>
-                <div className="w-full h-px bg-[var(--line)] overflow-hidden">
-                  <div
-                    className="h-full bg-[var(--ink)] origin-left transition-transform duration-500"
-                    style={{
-                      transform: `scaleX(${ratio})`,
-                      transitionTimingFunction: 'var(--ease-out)',
-                    }}
-                  />
-                </div>
-                <div className="max-h-44 overflow-y-auto pt-2 space-y-1.5 text-[11px] text-[var(--grey)]">
-                  {logs.map((line, i) => (
-                    <div key={i} className="num truncate">
-                      {line}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="pt-10 mt-10 border-t border-[var(--line)] flex items-baseline justify-between text-[10px] text-[var(--grey)]">
-            <span>NB3 / L2D · Universal Pipeline</span>
-            <span className="num">Chroma #FF00FF · Unmix · Auto-Landmark</span>
+            <div className="pt-4 border-t border-[var(--line)] flex items-center justify-between gap-3">
+              <span className="text-[11px] text-[var(--grey)]">
+                预计耗时约 4–5 分钟（内置 4 req/min 限流保护与断点续传）
+              </span>
+              <button
+                onClick={handleStart}
+                disabled={running || !previewUrl || !serverOnline}
+                className="h-9 px-5 bg-[var(--ink)] text-white text-[13px] font-medium hover:opacity-85 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer shrink-0 transition-opacity"
+              >
+                {running ? `拆件中 (${pct}%)` : '开始自动拆件 →'}
+              </button>
+            </div>
           </div>
         </div>
+
+        {/* 18-Step Live Progress Matrix */}
+        {(running || logs.length > 0) && (
+          <div className="border border-[var(--line)] p-5 space-y-4">
+            <div className="flex items-center justify-between text-[12px]">
+              <span className="font-bold text-[var(--ink)]">实时拆件进度</span>
+              <span className="num text-[var(--ink)]">
+                {progress.completed} / {progress.total} ({pct}%)
+              </span>
+            </div>
+
+            <div className="w-full h-1 bg-[var(--line)] overflow-hidden">
+              <div
+                className="h-full bg-[var(--ink)] transition-all duration-300"
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2">
+              {LAYER_ITEMS.map((item) => {
+                const st = layerStatuses[item.id] ?? 'pending';
+                return (
+                  <div
+                    key={item.id}
+                    className={`px-2.5 py-2 border text-[11px] transition-colors ${
+                      st === 'done'
+                        ? 'border-[var(--ink)] bg-[var(--ink)] text-white'
+                        : st === 'running' || st === 'retrying'
+                          ? 'border-[var(--ink)] bg-[var(--soft)] text-[var(--ink)] font-medium'
+                          : 'border-[var(--line)] bg-paper text-[var(--grey)]'
+                    }`}
+                  >
+                    <div className="truncate">{item.label}</div>
+                    <div className="text-[10px] opacity-75 mt-0.5">
+                      {st === 'done'
+                        ? '已完成'
+                        : st === 'running'
+                          ? '生成中...'
+                          : st === 'retrying'
+                            ? '防放大重试...'
+                            : '等待'}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="max-h-32 overflow-y-auto p-3 bg-[var(--soft)] border border-[var(--line)] text-[11px] text-[var(--grey)] num space-y-1">
+              {logs.map((line, i) => (
+                <div key={i} className="truncate">
+                  {line}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
