@@ -1,0 +1,365 @@
+#!/usr/bin/env node
+/**
+ * Universal Any-Character Nano Banana 3 Live2D Auto-Decomposer
+ *
+ * Give it ANY character front-facing (or dynamic) image and an NB3_API_KEY:
+ *   NB3_API_KEY="..." node scripts/auto_decompose.mjs --input my_char.png --out-dir public/models/my_char --already-front
+ *
+ * Runs:
+ *   Stage 1: Master front A-pose normalization onto 100% pure #FF00FF magenta background
+ *   Stage 2: 15 character-agnostic pixel-locked NB3 layer isolations (parallel concurrency=3 + anti-zoom retry)
+ *   Stage 3: Universal zero-hardcoded-coordinate matting & auto-landmark splitting (universal_process_rig.py)
+ */
+
+import fs from 'fs';
+import path from 'path';
+import { spawn } from 'child_process';
+import { callNb3 } from './nb3_client.mjs';
+
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+
+const MASTER_FROM_FRONT_PROMPT =
+  'LIVE2D MASTER NORMALIZATION: Keep this EXACT anime character from the input image with 100% identical character design, hairstyle, hair color, eye color, face, outfit, accessories, proportions, and front-facing standing pose (arms slightly separated from torso in a clean symmetrical A-pose, head upright looking straight forward with neutral gentle smile, knee-up 3/4 VTuber framing centered in a 3:4 canvas). ' +
+  'Replace the ENTIRE background with a 100% solid uniform pure neon magenta (#FF00FF) flat background ONLY — NO gradients, NO shadows, NO sparkles, NO patterns, NO text, NO watermarks. Clean crisp anime cel-shading lineart.';
+
+const MASTER_FROM_ANY_POSE_PROMPT =
+  'Create a canonical Live2D VTuber model reference sheet (knee-up 3/4 body shot, strictly symmetrical front-facing standing A-pose, centered in a 3:4 canvas) of this EXACT anime character from the input image. ' +
+  'Preserve 100% of her/his design, hairstyle, hair color, eye color, outfit, accessories, ears, tail, and props faithfully. ' +
+  'POSE: head completely upright with zero tilt, wide open eyes looking straight forward, gentle closed smile, BOTH arms symmetrically lowered outward at a 25-degree angle away from the torso so sleeves and hands do NOT overlap the jacket/hips. ' +
+  'BACKGROUND: 100% solid uniform pure neon magenta (#FF00FF) flat background ONLY — NO gradients, NO shadows, NO sparkles, NO hearts, NO text, NO watermarks.';
+
+export const UNIVERSAL_LAYERS = [
+  {
+    id: 'face_base',
+    label: '无耳干净脸模',
+    maxAreaRatio: 0.25,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s clean featureless face skin oval (from top of head dome down to chin) on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE all hair, bangs, side locks, back hair, ears, animal ears, headgear, earrings, neck, body, clothes, and props. COMPLETELY ERASE all facial features (eyes, eyelashes, eyebrows, nose, mouth) and smoothly inpaint clean face skin with soft cheek blush across the entire face and forehead.',
+  },
+  {
+    id: 'body_inner',
+    label: '内搭躯干与下装',
+    maxAreaRatio: 0.70,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s inner body layer on a 100% solid uniform pure neon magenta (#FF00FF) background: neck (extend the skin neck smoothly upward ~50px above the chin so the neck top is cleanly rounded with no head), choker/collar if any, inner shirt/top/torso, and lower body/pants/skirt/legs — cleanly inpainting areas previously covered by outer jacket, hair, straps, or bags. COMPLETELY ERASE head, face, hair, headgear, outer jacket/coat, both sleeves/arms/hands, hanging bags/straps/props, and tail.',
+  },
+  {
+    id: 'outerwear',
+    label: '外套/马甲主体',
+    optional: true,
+    maxAreaRatio: 0.55,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s outer jacket, hoodie, coat, cardigan, or vest torso panels (excluding sleeves) on a 100% solid uniform pure neon magenta (#FF00FF) background. If the character does NOT wear an outer layer over their inner top, output a 100% solid pure #FF00FF magenta image. COMPLETELY ERASE sleeves/arms/hands, inner top, torso skin, pants/skirt, head, hair, bags, straps, and tail.',
+  },
+  {
+    id: 'arms_sleeves',
+    label: '独立双臂与袖子',
+    maxAreaRatio: 0.55,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY BOTH arms, sleeves, and hands from upper shoulder seams down to fingertips on a 100% solid uniform pure neon magenta (#FF00FF) background. Inpaint smooth rounded shoulder caps at the top of each shoulder/sleeve so they tuck cleanly behind the torso. COMPLETELY ERASE torso, jacket front panels, inner shirt, pants/skirt, head, hair, bags, straps, and tail.',
+  },
+  {
+    id: 'back_hair',
+    label: '后发轮廓',
+    maxAreaRatio: 0.50,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s back hair behind the head, ears, neck, and shoulders (cleanly inpainted continuously behind the neck and back of head) on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE front forehead bangs, cheek-framing side hair locks, top headgear/animal ears, face, neck, body, clothes, and tail.',
+  },
+  {
+    id: 'hair_bangs',
+    label: '前刘海与发冠',
+    maxAreaRatio: 0.35,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s center front forehead bangs (between/above the eyes) AND top crown hair dome on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE cheek-framing side hair locks/pigtails, back hair behind the neck, animal ears/hats/headgear, face skin, eyes, eyebrows, nose, mouth, and body.',
+  },
+  {
+    id: 'hair_sides',
+    label: '左右侧发',
+    maxAreaRatio: 0.40,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s left and right cheek-framing side hair locks/curls/pigtails on a 100% solid uniform pure neon magenta (#FF00FF) background, leaving the center forehead and face completely empty #FF00FF. COMPLETELY ERASE center front bangs, top crown dome, back hair behind the neck, animal ears/hats/headgear, face, eyes, earrings, neck, and body.',
+  },
+  {
+    id: 'headgear',
+    label: '头饰与兽耳',
+    optional: true,
+    maxAreaRatio: 0.25,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s top headgear — animal ears, horns, ribbons, bows, hair clips, or hat — on a 100% solid uniform pure neon magenta (#FF00FF) background, extending their bottom bases slightly downward (~20px) so they tuck behind the hair crown. If the character has NO headgear or animal ears, output 100% solid #FF00FF. COMPLETELY ERASE all hair, face, and body.',
+  },
+  {
+    id: 'ears_human',
+    label: '人耳与耳环',
+    optional: true,
+    maxAreaRatio: 0.15,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s left and right human ears (and earrings if any) at exact reference head-side coordinates on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE face skin, hair, animal ears/headgear, neck, and body.',
+  },
+  {
+    id: 'accessories_back',
+    label: '后置尾巴/披风/武器',
+    optional: true,
+    maxAreaRatio: 0.45,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY rear props and accessories behind the body such as a fluffy tail, rear cape, wings, swords/katanas/weapons behind the waist, floating blades, or rear waist ribbons (extending hidden roots ~60px behind the hip/back) on a 100% solid uniform pure neon magenta (#FF00FF) background. If the character has NO rear props/tail/weapons, output 100% solid #FF00FF. COMPLETELY ERASE body, clothes, hair, head, and front props.',
+  },
+  {
+    id: 'accessories_front',
+    label: '前置挎包/挂件',
+    optional: true,
+    maxAreaRatio: 0.40,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY front hanging/crossbody props and accessories such as crossbody straps, cameras, hip pouches, bags, plush keychains, lanyards, or dangling front ribbons on a 100% solid uniform pure neon magenta (#FF00FF) background. If the character has NO front straps/bags/props, output 100% solid #FF00FF. COMPLETELY ERASE body, clothes, jacket, sleeves, hands, head, hair, and tail.',
+  },
+  {
+    id: 'features_neutral',
+    label: '中性五官层',
+    maxAreaRatio: 0.12,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. DO NOT zoom in! Output ONLY the character\'s small floating neutral facial features at their EXACT pixel coordinates on a 100% solid uniform pure neon magenta (#FF00FF) background: BOTH eyebrows, BOTH wide-open eyes (white sclera, iris, white highlights, upper & lower eyelashes, eyelid creases), tiny nose, and closed neutral smile mouth line. COMPLETELY ERASE face skin, cheek blush, jaw outline, hair, ears, neck, and body.',
+  },
+  {
+    id: 'eyes_iris_only',
+    label: '完整椭圆虹膜',
+    maxAreaRatio: 0.06,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. STRICTLY DO NOT ZOOM IN OR RE-CENTER — the two irises MUST stay tiny in the exact upper-center eye positions of the 3:4 canvas! Output ONLY the character\'s two complete oval irises/pupils (preserving their EXACT original iris color) on a 100% solid uniform pure neon magenta (#FF00FF) background. Smoothly complete the top of each iris oval and REMOVE all white specular highlight dots inside them. COMPLETELY ERASE white sclera, eyelashes, eyebrows, face skin, hair, ears, and body.',
+  },
+  {
+    id: 'expr_alt',
+    label: '微笑闭眼与张口',
+    maxAreaRatio: 0.10,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. DO NOT zoom in! Output ONLY two small floating alternate facial parts at the EXACT eye and mouth coordinates on a 100% solid uniform pure neon magenta (#FF00FF) background: (1) BOTH happy upward-curved closed smiling eyelash arcs (completely closed, no open eyes/iris) and (2) an open happy anime "A" mouth (dark lip outline, pink-red cavity, white upper teeth row at top, soft pink tongue at bottom). COMPLETELY ERASE skin, eyebrows, nose, hair, ears, and body.',
+  },
+  {
+    id: 'mouth_pout',
+    label: 'O/U 嘟嘴圆唇',
+    maxAreaRatio: 0.04,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. DO NOT zoom in! Output ONLY a single tiny cute rounded anime "O"/"U" open pout mouth (crisp dark outline, soft pink-red interior) at the EXACT mouth coordinates of the reference image on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE everything else.',
+  },
+  {
+    id: 'eyes_starry',
+    label: '星星眼星芒',
+    maxAreaRatio: 0.05,
+    prompt:
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. DO NOT zoom in! Output ONLY two tiny cute sparkling anime four-pointed star eye highlight overlays (bright white/pastel-gold stars + tiny sparkle dots) positioned cleanly inside the EXACT left and right iris centers on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE everything else.',
+  },
+];
+
+function checkForegroundRatio(imgPath) {
+  return new Promise((resolve) => {
+    const py = spawn('python3', [
+      '-c',
+      `import sys, numpy as np
+from PIL import Image
+arr = np.array(Image.open(sys.argv[1]).convert('RGB'), dtype=np.int16)
+m = np.minimum(arr[:,:,0], arr[:,:,2]) - arr[:,:,1]
+print(f"{float((m < 140).mean()):.6f}")`,
+      imgPath,
+    ]);
+    let out = '';
+    py.stdout.on('data', (d) => (out += d.toString()));
+    py.on('close', () => {
+      const val = parseFloat(out.trim());
+      resolve(Number.isFinite(val) ? val : 0);
+    });
+  });
+}
+
+function runPythonRigProcessor({ rawDir, outDir, verifyDir, modelName, srcPrefix, onLog }) {
+  return new Promise((resolve, reject) => {
+    const scriptPath = path.join(ROOT, 'scripts', 'universal_process_rig.py');
+    const pyArgs = [scriptPath, '--raw-dir', rawDir, '--out-dir', outDir, '--name', modelName, '--src-prefix', srcPrefix];
+    if (verifyDir) pyArgs.push('--verify-dir', verifyDir);
+
+    const proc = spawn('python3', pyArgs);
+    let stderr = '';
+    proc.stdout.on('data', (d) => {
+      for (const line of d.toString().split('\n').filter(Boolean)) {
+        onLog?.(line);
+      }
+    });
+    proc.stderr.on('data', (d) => {
+      stderr += d.toString();
+    });
+    proc.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`universal_process_rig.py exited ${code}: ${stderr.slice(0, 500)}`));
+    });
+  });
+}
+
+export async function runAutoDecompose({
+  inputPath,
+  outDir,
+  apiKey,
+  apiUrl,
+  modelName = 'Custom NB3 Character',
+  alreadyFront = true,
+  concurrency = 2,
+  minIntervalMs = 15500,
+  resume = true,
+  srcPrefix = './model/parts',
+  onProgress,
+}) {
+  const prevKey = process.env.NB3_API_KEY;
+  const prevUrl = process.env.NB3_API_URL;
+  if (apiKey) process.env.NB3_API_KEY = apiKey;
+  if (apiUrl) process.env.NB3_API_URL = apiUrl;
+
+  const rawDir = path.join(outDir, 'raw');
+  const modelDir = path.join(outDir, 'model');
+  const verifyDir = path.join(outDir, 'verify');
+  fs.mkdirSync(rawDir, { recursive: true });
+  fs.mkdirSync(modelDir, { recursive: true });
+
+  const totalSteps = UNIVERSAL_LAYERS.length + 2; // Master + 16 layers + Python rig build
+  let completed = 0;
+  let lastReqStart = 0;
+
+  // Rate-limit friendly pacing gate (keeps comfortably under 4 req/min)
+  const paceGate = async () => {
+    const now = Date.now();
+    const wait = Math.max(0, lastReqStart + minIntervalMs - now);
+    lastReqStart = now + wait;
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  };
+
+  const emit = (payload) => {
+    onProgress?.({ completed, total: totalSteps, ...payload });
+  };
+
+  try {
+    // Stage 1: Master Front Sheet on #FF00FF (supports checkpoint resume!)
+    const masterPath = path.join(rawDir, 'master_front.png');
+    if (resume && fs.existsSync(masterPath) && fs.statSync(masterPath).size > 20000) {
+      completed += 1;
+      emit({ stage: 'master', layerId: 'master_front', status: 'done', message: '复用已有正面基准图 (checkpoint resume)...' });
+    } else {
+      emit({ stage: 'master', layerId: 'master_front', message: 'Stage 1: 正在生成纯品红抠像背景正面基准图...' });
+      await paceGate();
+      const { buffer: masterBuf } = await callNb3({
+        mode: 'img2img',
+        imagePath: inputPath,
+        prompt: alreadyFront ? MASTER_FROM_FRONT_PROMPT : MASTER_FROM_ANY_POSE_PROMPT,
+        aspectRatio: '3:4',
+        imageSize: '2K',
+      });
+      fs.writeFileSync(masterPath, masterBuf);
+      completed += 1;
+      emit({ stage: 'master', layerId: 'master_front', status: 'done', message: '正面基准图生成完成，启动 16 组部件隔离...' });
+    }
+
+    // Stage 2: Parallel universal layer isolation with automatic anti-zoom QA retry & checkpoint resume
+    const queue = [...UNIVERSAL_LAYERS];
+    const workers = Array.from({ length: Math.max(1, Math.min(concurrency, 3)) }, async () => {
+      while (queue.length > 0) {
+        const spec = queue.shift();
+        const layerPath = path.join(rawDir, `${spec.id}.png`);
+        if (resume && fs.existsSync(layerPath) && fs.statSync(layerPath).size > 15000) {
+          completed += 1;
+          emit({ stage: 'layers', layerId: spec.id, status: 'done', message: `复用已有图层：${spec.label} (${spec.id})` });
+          continue;
+        }
+        emit({ stage: 'layers', layerId: spec.id, status: 'running', message: `正在隔离生成：${spec.label} (${spec.id})...` });
+
+        let attempt = 0;
+        let ok = false;
+        while (attempt < 2 && !ok) {
+          attempt++;
+          const prompt =
+            attempt === 1
+              ? spec.prompt
+              : `${spec.prompt} CRITICAL CORRECTION: Your previous output zoomed in or kept extra regions! You MUST preserve the EXACT 1:1 full 3:4 canvas scale where the isolated part occupies ONLY its tiny original bounding box and >=92% of the canvas is solid #FF00FF magenta!`;
+
+          await paceGate();
+          const { buffer } = await callNb3({
+            mode: 'img2img',
+            imagePath: masterPath,
+            prompt,
+            aspectRatio: '3:4',
+            imageSize: '2K',
+          });
+          fs.writeFileSync(layerPath, buffer);
+
+          const fgRatio = await checkForegroundRatio(layerPath);
+          if (spec.maxAreaRatio && fgRatio > spec.maxAreaRatio && attempt < 2) {
+            emit({
+              stage: 'layers',
+              layerId: spec.id,
+              status: 'retrying',
+              message: `${spec.label} 检测到构图放大/残留 (fg=${(fgRatio * 100).toFixed(1)}%)，自动强化像素锁定重试...`,
+            });
+            continue;
+          }
+          ok = true;
+        }
+
+        completed += 1;
+        emit({ stage: 'layers', layerId: spec.id, status: 'done', message: `完成隔离：${spec.label} (${spec.id})` });
+      }
+    });
+    await Promise.all(workers);
+
+    // Stage 3: Universal chroma-key matting + auto-landmark Live2D part extraction
+    emit({ stage: 'rig', layerId: 'process_rig', status: 'running', message: 'Stage 3: 正在执行 2K 反混色抠像、自动地标定位与 40+ 微件拆分...' });
+    await runPythonRigProcessor({
+      rawDir,
+      outDir: modelDir,
+      verifyDir,
+      modelName,
+      srcPrefix,
+      onLog: (line) => emit({ stage: 'rig', message: line }),
+    });
+
+    completed = totalSteps;
+    const manifest = JSON.parse(fs.readFileSync(path.join(modelDir, 'rig.json'), 'utf-8'));
+    emit({
+      stage: 'done',
+      status: 'done',
+      partCount: manifest.parts.length,
+      message: `全部拆件完成！共生成 ${manifest.parts.length} 个独立 RGBA Live2D 部件。`,
+    });
+    return manifest;
+  } finally {
+    if (prevKey === undefined) delete process.env.NB3_API_KEY;
+    else process.env.NB3_API_KEY = prevKey;
+    if (prevUrl === undefined) delete process.env.NB3_API_URL;
+    else process.env.NB3_API_URL = prevUrl;
+  }
+}
+
+// CLI execution
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+  const args = process.argv.slice(2);
+  const getArg = (flag, fallback) => {
+    const idx = args.indexOf(flag);
+    return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : fallback;
+  };
+  const inputPath = getArg('--input', '');
+  const outDir = getArg('--out-dir', path.join(ROOT, 'output_rig'));
+  const modelName = getArg('--name', 'Custom NB3 Character');
+  const srcPrefix = getArg('--src-prefix', './model/parts');
+  const alreadyFront = args.includes('--already-front');
+  const concurrency = parseInt(getArg('--concurrency', '3'), 10);
+
+  if (!inputPath) {
+    console.error('Usage: NB3_API_KEY="..." node scripts/auto_decompose.mjs --input front.png --out-dir ./out [--already-front]');
+    process.exit(1);
+  }
+
+  runAutoDecompose({
+    inputPath: path.resolve(inputPath),
+    outDir: path.resolve(outDir),
+    modelName,
+    srcPrefix,
+    alreadyFront,
+    concurrency,
+    onProgress: (ev) => console.log(`[${ev.completed}/${ev.total}] ${ev.message}`),
+  }).catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

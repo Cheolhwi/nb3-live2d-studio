@@ -1,0 +1,919 @@
+{
+  "modelName": "Monochrome Katana (黑白太刀)",
+  "version": "2.0.0-universal-40parts",
+  "canvasWidth": 876,
+  "canvasHeight": 1168,
+  "headPivot": [
+    0.4988584474885845,
+    0.23195205479452055
+  ],
+  "neckPivot": [
+    0.4988584474885845,
+    0.27179794520547945
+  ],
+  "eyeLCenter": [
+    0.5383040115189806,
+    0.17512999243216587
+  ],
+  "eyeRCenter": [
+    0.46088246910633557,
+    0.1751109231018404
+  ],
+  "mouthCenter": [
+    0.4997146118721461,
+    0.21404109589041095
+  ],
+  "parts": [
+    {
+      "id": "tail",
+      "name": "Rear Accessory / Tail",
+      "nameZh": "后置尾巴与配饰",
+      "group": "accessory",
+      "zIndex": 0,
+      "pivot": [
+        0.35779109589041097,
+        0.4642123287671233
+      ],
+      "meshCols": 14,
+      "meshRows": 12,
+      "src": "./models/katana_girl/parts/tail.png",
+      "bounds": {
+        "x": 210,
+        "y": 399,
+        "w": 635,
+        "h": 681
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "back_hair",
+      "name": "Back Hair",
+      "nameZh": "后发",
+      "group": "hair",
+      "zIndex": 1,
+      "pivot": [
+        0.5099885844748858,
+        0.13388270547945205
+      ],
+      "meshCols": 16,
+      "meshRows": 14,
+      "src": "./models/katana_girl/parts/back_hair.png",
+      "bounds": {
+        "x": 308,
+        "y": 45,
+        "w": 278,
+        "h": 421
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "arm_R",
+      "name": "Right Arm & Sleeve",
+      "nameZh": "右臂与袖子",
+      "group": "body",
+      "zIndex": 2,
+      "pivot": [
+        0.37822488584474884,
+        0.35470890410958905
+      ],
+      "meshCols": 12,
+      "meshRows": 16,
+      "src": "./models/katana_girl/parts/arm_R.png",
+      "bounds": {
+        "x": 156,
+        "y": 353,
+        "w": 215,
+        "h": 448
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "arm_L",
+      "name": "Left Arm & Sleeve",
+      "nameZh": "左臂与袖子",
+      "group": "body",
+      "zIndex": 3,
+      "pivot": [
+        0.6212043378995433,
+        0.35470890410958905
+      ],
+      "meshCols": 12,
+      "meshRows": 16,
+      "src": "./models/katana_girl/parts/arm_L.png",
+      "bounds": {
+        "x": 505,
+        "y": 353,
+        "w": 215,
+        "h": 448
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "body_inner",
+      "name": "Inner Body & Legs",
+      "nameZh": "内搭躯干与下装",
+      "group": "body",
+      "zIndex": 4,
+      "pivot": [
+        0.4988584474885845,
+        0.27179794520547945
+      ],
+      "meshCols": 16,
+      "meshRows": 36,
+      "src": "./models/katana_girl/parts/body_inner.png",
+      "bounds": {
+        "x": 270,
+        "y": 236,
+        "w": 336,
+        "h": 932
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "neck_shadow",
+      "name": "Dynamic Chin Shadow",
+      "nameZh": "动态下颌颈影",
+      "group": "body",
+      "zIndex": 5,
+      "pivot": [
+        0.4988584474885845,
+        0.23929794520547945
+      ],
+      "meshCols": 6,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/neck_shadow.png",
+      "bounds": {
+        "x": 410,
+        "y": 260,
+        "w": 56,
+        "h": 40
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "body_inner"
+    },
+    {
+      "id": "jacket_torso",
+      "name": "Outerwear Jacket",
+      "nameZh": "外套主体",
+      "group": "body",
+      "zIndex": 6,
+      "pivot": [
+        0.4997146118721461,
+        0.336181506849315
+      ],
+      "meshCols": 16,
+      "meshRows": 16,
+      "src": "./models/katana_girl/parts/jacket_torso.png",
+      "bounds": {
+        "x": 265,
+        "y": 338,
+        "w": 346,
+        "h": 389
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "hip_bag_plush",
+      "name": "Right Side Props",
+      "nameZh": "右侧配饰与挂件",
+      "group": "accessory",
+      "zIndex": 7,
+      "pivot": [
+        0.39502283105022834,
+        0.38402397260273974
+      ],
+      "meshCols": 10,
+      "meshRows": 16,
+      "src": "./models/katana_girl/parts/hip_bag_plush.png",
+      "bounds": {
+        "x": 286,
+        "y": 419,
+        "w": 90,
+        "h": 259
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "ear_R",
+      "name": "Right Ear",
+      "nameZh": "右耳（反视差）",
+      "group": "head",
+      "zIndex": 8,
+      "pivot": [
+        0.4321632420091324,
+        0.18107876712328766
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/ear_R.png",
+      "bounds": {
+        "x": 355,
+        "y": 184,
+        "w": 39,
+        "h": 56
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "ear_L",
+      "name": "Left Ear",
+      "nameZh": "左耳（反视差）",
+      "group": "head",
+      "zIndex": 9,
+      "pivot": [
+        0.5672659817351599,
+        0.1819349315068493
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/ear_L.png",
+      "bounds": {
+        "x": 481,
+        "y": 184,
+        "w": 40,
+        "h": 58
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "face_base",
+      "name": "Earless Face Base",
+      "nameZh": "无耳干净脸模",
+      "group": "head",
+      "zIndex": 10,
+      "pivot": [
+        0.4988584474885845,
+        0.23195205479452055
+      ],
+      "meshCols": 14,
+      "meshRows": 14,
+      "src": "./models/katana_girl/parts/face_base.png",
+      "bounds": {
+        "x": 357,
+        "y": 85,
+        "w": 161,
+        "h": 200
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "eye_R_sclera",
+      "name": "Right Sclera (Mask)",
+      "nameZh": "右眼眼白（蒙版）",
+      "group": "face",
+      "zIndex": 11,
+      "pivot": [
+        0.46088246910633557,
+        0.1751109231018404
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_R_sclera.png",
+      "bounds": {
+        "x": 381,
+        "y": 185,
+        "w": 43,
+        "h": 40
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "eye_L_sclera",
+      "name": "Left Sclera (Mask)",
+      "nameZh": "左眼眼白（蒙版）",
+      "group": "face",
+      "zIndex": 12,
+      "pivot": [
+        0.5383040115189806,
+        0.17512999243216587
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_L_sclera.png",
+      "bounds": {
+        "x": 452,
+        "y": 185,
+        "w": 43,
+        "h": 44
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "eye_R_iris",
+      "name": "Right Iris",
+      "nameZh": "右眼完整虹膜",
+      "group": "face",
+      "zIndex": 13,
+      "pivot": [
+        0.46088246910633557,
+        0.1751109231018404
+      ],
+      "meshCols": 6,
+      "meshRows": 6,
+      "src": "./models/katana_girl/parts/eye_R_iris.png",
+      "bounds": {
+        "x": 387,
+        "y": 187,
+        "w": 34,
+        "h": 36
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "eye_R_sclera"
+    },
+    {
+      "id": "eye_L_iris",
+      "name": "Left Iris",
+      "nameZh": "左眼完整虹膜",
+      "group": "face",
+      "zIndex": 14,
+      "pivot": [
+        0.5383040115189806,
+        0.17512999243216587
+      ],
+      "meshCols": 6,
+      "meshRows": 6,
+      "src": "./models/katana_girl/parts/eye_L_iris.png",
+      "bounds": {
+        "x": 455,
+        "y": 187,
+        "w": 34,
+        "h": 36
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "eye_L_sclera"
+    },
+    {
+      "id": "eye_R_highlight_sub",
+      "name": "Right Sub-Highlight",
+      "nameZh": "右眼次高光",
+      "group": "face",
+      "zIndex": 15,
+      "pivot": [
+        0.46088246910633557,
+        0.1751109231018404
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_R_highlight_sub.png",
+      "bounds": {
+        "x": 394,
+        "y": 202,
+        "w": 18,
+        "h": 18
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "eye_R_sclera"
+    },
+    {
+      "id": "eye_L_highlight_sub",
+      "name": "Left Sub-Highlight",
+      "nameZh": "左眼次高光",
+      "group": "face",
+      "zIndex": 16,
+      "pivot": [
+        0.5383040115189806,
+        0.17512999243216587
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_L_highlight_sub.png",
+      "bounds": {
+        "x": 458,
+        "y": 204,
+        "w": 13,
+        "h": 12
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "eye_L_sclera"
+    },
+    {
+      "id": "eye_R_highlight_main",
+      "name": "Right Main Highlight",
+      "nameZh": "右眼主高光",
+      "group": "face",
+      "zIndex": 17,
+      "pivot": [
+        0.46088246910633557,
+        0.1751109231018404
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_R_highlight_main.png",
+      "bounds": {
+        "x": 399,
+        "y": 196,
+        "w": 12,
+        "h": 11
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "eye_R_sclera"
+    },
+    {
+      "id": "eye_L_highlight_main",
+      "name": "Left Main Highlight",
+      "nameZh": "左眼主高光",
+      "group": "face",
+      "zIndex": 18,
+      "pivot": [
+        0.5383040115189806,
+        0.17512999243216587
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_L_highlight_main.png",
+      "bounds": {
+        "x": 465,
+        "y": 196,
+        "w": 12,
+        "h": 12
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "eye_L_sclera"
+    },
+    {
+      "id": "eye_R_starry",
+      "name": "Right Starry Overlay",
+      "nameZh": "右眼星芒",
+      "group": "face",
+      "zIndex": 19,
+      "pivot": [
+        0.46088246910633557,
+        0.1751109231018404
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_R_starry.png",
+      "bounds": {
+        "x": 388,
+        "y": 189,
+        "w": 31,
+        "h": 33
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "eye_R_sclera"
+    },
+    {
+      "id": "eye_L_starry",
+      "name": "Left Starry Overlay",
+      "nameZh": "左眼星芒",
+      "group": "face",
+      "zIndex": 20,
+      "pivot": [
+        0.5383040115189806,
+        0.17512999243216587
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_L_starry.png",
+      "bounds": {
+        "x": 456,
+        "y": 189,
+        "w": 32,
+        "h": 33
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "eye_L_sclera"
+    },
+    {
+      "id": "eye_R_lashes_lower",
+      "name": "Right Lower Lash",
+      "nameZh": "右眼下睫毛",
+      "group": "face",
+      "zIndex": 21,
+      "pivot": [
+        0.46088246910633557,
+        0.1751109231018404
+      ],
+      "meshCols": 6,
+      "meshRows": 2,
+      "src": "./models/katana_girl/parts/eye_R_lashes_lower.png",
+      "bounds": {
+        "x": 384,
+        "y": 206,
+        "w": 34,
+        "h": 20
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "eye_L_lashes_lower",
+      "name": "Left Lower Lash",
+      "nameZh": "左眼下睫毛",
+      "group": "face",
+      "zIndex": 22,
+      "pivot": [
+        0.5383040115189806,
+        0.17512999243216587
+      ],
+      "meshCols": 6,
+      "meshRows": 2,
+      "src": "./models/katana_girl/parts/eye_L_lashes_lower.png",
+      "bounds": {
+        "x": 458,
+        "y": 206,
+        "w": 32,
+        "h": 20
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "eye_R_lashes_upper",
+      "name": "Right Upper Lash",
+      "nameZh": "右眼上睫毛",
+      "group": "face",
+      "zIndex": 23,
+      "pivot": [
+        0.46088246910633557,
+        0.1751109231018404
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_R_lashes_upper.png",
+      "bounds": {
+        "x": 370,
+        "y": 182,
+        "w": 56,
+        "h": 36
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "eye_L_lashes_upper",
+      "name": "Left Upper Lash",
+      "nameZh": "左眼上睫毛",
+      "group": "face",
+      "zIndex": 24,
+      "pivot": [
+        0.5383040115189806,
+        0.17512999243216587
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_L_lashes_upper.png",
+      "bounds": {
+        "x": 450,
+        "y": 183,
+        "w": 56,
+        "h": 35
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "eye_R_closed",
+      "name": "Right Closed Smile",
+      "nameZh": "右眼微笑闭眼",
+      "group": "face",
+      "zIndex": 25,
+      "pivot": [
+        0.46088246910633557,
+        0.1751109231018404
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_R_closed.png",
+      "bounds": {
+        "x": 373,
+        "y": 191,
+        "w": 53,
+        "h": 26
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "eye_L_closed",
+      "name": "Left Closed Smile",
+      "nameZh": "左眼微笑闭眼",
+      "group": "face",
+      "zIndex": 26,
+      "pivot": [
+        0.5383040115189806,
+        0.17512999243216587
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/eye_L_closed.png",
+      "bounds": {
+        "x": 450,
+        "y": 190,
+        "w": 52,
+        "h": 27
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "mouth_cavity",
+      "name": "Mouth Cavity (Mask)",
+      "nameZh": "口腔内壁（蒙版）",
+      "group": "face",
+      "zIndex": 27,
+      "pivot": [
+        0.4997146118721461,
+        0.21404109589041095
+      ],
+      "meshCols": 8,
+      "meshRows": 6,
+      "src": "./models/katana_girl/parts/mouth_cavity.png",
+      "bounds": {
+        "x": 418,
+        "y": 232,
+        "w": 40,
+        "h": 32
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "mouth_tongue",
+      "name": "Mouth Tongue",
+      "nameZh": "舌头",
+      "group": "face",
+      "zIndex": 28,
+      "pivot": [
+        0.4997146118721461,
+        0.21404109589041095
+      ],
+      "meshCols": 6,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/mouth_tongue.png",
+      "bounds": {
+        "x": 421,
+        "y": 238,
+        "w": 34,
+        "h": 24
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "mouth_cavity"
+    },
+    {
+      "id": "mouth_teeth",
+      "name": "Upper Teeth",
+      "nameZh": "上排牙齿",
+      "group": "face",
+      "zIndex": 29,
+      "pivot": [
+        0.4997146118721461,
+        0.21404109589041095
+      ],
+      "meshCols": 6,
+      "meshRows": 2,
+      "src": "./models/katana_girl/parts/mouth_teeth.png",
+      "bounds": {
+        "x": 426,
+        "y": 234,
+        "w": 24,
+        "h": 11
+      },
+      "visible": true,
+      "opacity": 1,
+      "clipBy": "mouth_cavity"
+    },
+    {
+      "id": "mouth_lip_open",
+      "name": "Open Lip Outline",
+      "nameZh": "张口唇线",
+      "group": "face",
+      "zIndex": 30,
+      "pivot": [
+        0.4997146118721461,
+        0.21404109589041095
+      ],
+      "meshCols": 8,
+      "meshRows": 6,
+      "src": "./models/katana_girl/parts/mouth_lip_open.png",
+      "bounds": {
+        "x": 418,
+        "y": 231,
+        "w": 40,
+        "h": 33
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "mouth_pout",
+      "name": "Pout O/U Mouth",
+      "nameZh": "嘟嘴圆唇",
+      "group": "face",
+      "zIndex": 31,
+      "pivot": [
+        0.4997146118721461,
+        0.21404109589041095
+      ],
+      "meshCols": 6,
+      "meshRows": 6,
+      "src": "./models/katana_girl/parts/mouth_pout.png",
+      "bounds": {
+        "x": 423,
+        "y": 234,
+        "w": 30,
+        "h": 33
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "mouth_closed",
+      "name": "Closed Smile Line",
+      "nameZh": "闭口微笑",
+      "group": "face",
+      "zIndex": 32,
+      "pivot": [
+        0.4997146118721461,
+        0.21404109589041095
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./models/katana_girl/parts/mouth_closed.png",
+      "bounds": {
+        "x": 421,
+        "y": 242,
+        "w": 34,
+        "h": 16
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "brow_R",
+      "name": "Right Eyebrow",
+      "nameZh": "右眉毛",
+      "group": "face",
+      "zIndex": 33,
+      "pivot": [
+        0.4594748858447489,
+        0.15368150684931506
+      ],
+      "meshCols": 8,
+      "meshRows": 2,
+      "src": "./models/katana_girl/parts/brow_R.png",
+      "bounds": {
+        "x": 380,
+        "y": 172,
+        "w": 45,
+        "h": 16
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "brow_L",
+      "name": "Left Eyebrow",
+      "nameZh": "左眉毛",
+      "group": "face",
+      "zIndex": 34,
+      "pivot": [
+        0.5396689497716894,
+        0.15368150684931506
+      ],
+      "meshCols": 8,
+      "meshRows": 2,
+      "src": "./models/katana_girl/parts/brow_L.png",
+      "bounds": {
+        "x": 451,
+        "y": 172,
+        "w": 44,
+        "h": 16
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "hair_side_R",
+      "name": "Right Side Hair",
+      "nameZh": "右侧发",
+      "group": "hair",
+      "zIndex": 35,
+      "pivot": [
+        0.4510502283105023,
+        0.14910102739726028
+      ],
+      "meshCols": 10,
+      "meshRows": 14,
+      "src": "./models/katana_girl/parts/hair_side_R.png",
+      "bounds": {
+        "x": 342,
+        "y": 151,
+        "w": 80,
+        "h": 153
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "hair_side_L",
+      "name": "Left Side Hair",
+      "nameZh": "左侧发",
+      "group": "hair",
+      "zIndex": 36,
+      "pivot": [
+        0.5609817351598174,
+        0.14935787671232875
+      ],
+      "meshCols": 10,
+      "meshRows": 14,
+      "src": "./models/katana_girl/parts/hair_side_L.png",
+      "bounds": {
+        "x": 460,
+        "y": 133,
+        "w": 97,
+        "h": 331
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "earring_L",
+      "name": "Left Dangling Earring",
+      "nameZh": "左垂坠耳环/流苏",
+      "group": "accessory",
+      "zIndex": 37,
+      "pivot": [
+        0.5559360730593608,
+        0.2103595890410959
+      ],
+      "meshCols": 4,
+      "meshRows": 6,
+      "src": "./models/katana_girl/parts/earring_L.png",
+      "bounds": {
+        "x": 464,
+        "y": 229,
+        "w": 47,
+        "h": 141
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "hair_bangs",
+      "name": "Front Bangs & Crown",
+      "nameZh": "前刘海与发冠",
+      "group": "hair",
+      "zIndex": 38,
+      "pivot": [
+        0.5159817351598174,
+        0.06282534246575341
+      ],
+      "meshCols": 14,
+      "meshRows": 12,
+      "src": "./models/katana_girl/parts/hair_bangs.png",
+      "bounds": {
+        "x": 328,
+        "y": 33,
+        "w": 248,
+        "h": 271
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "hairpin_R",
+      "name": "Right Hairpin / Flower",
+      "nameZh": "右侧发饰/发花",
+      "group": "accessory",
+      "zIndex": 39,
+      "pivot": [
+        0.4129566210045662,
+        0.1348458904109589
+      ],
+      "meshCols": 6,
+      "meshRows": 6,
+      "src": "./models/katana_girl/parts/hairpin_R.png",
+      "bounds": {
+        "x": 324,
+        "y": 115,
+        "w": 76,
+        "h": 85
+      },
+      "visible": true,
+      "opacity": 1
+    }
+  ]
+}

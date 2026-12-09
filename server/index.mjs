@@ -1,0 +1,259 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency Local Auto-Decomposition Server for NB3 Live2D Studio
+ *
+ * Endpoints:
+ *   GET  /api/health              -> server status + whether NB3_API_KEY is pre-configured in env
+ *   GET  /api/models              -> list default + user-decomposed models
+ *   POST /api/decompose           -> upload front image (base64 data URL) & start async NB3 pipeline
+ *   GET  /api/jobs/:id/events     -> Server-Sent Events live progress stream
+ *   GET  /api/models/:id/zip      -> download all decomposed RGBA parts + rig.json as a .zip archive
+ */
+
+import http from 'http';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import { spawn } from 'child_process';
+import { runAutoDecompose } from '../scripts/auto_decompose.mjs';
+
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const MODELS_DIR = path.join(PUBLIC_DIR, 'models');
+const JOBS_TMP_DIR = path.join(ROOT, '.jobs');
+const PORT = parseInt(process.env.PORT || '8787', 10);
+
+fs.mkdirSync(MODELS_DIR, { recursive: true });
+fs.mkdirSync(JOBS_TMP_DIR, { recursive: true });
+
+const jobs = new Map();
+
+function sendJson(res, status, data) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+  });
+  res.end(JSON.stringify(data));
+}
+
+function readBody(req, maxBytes = 25 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > maxBytes) {
+        reject(new Error('Request payload too large (>25MB)'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
+    req.on('error', reject);
+  });
+}
+
+function listAvailableModels() {
+  const list = [];
+  const defaultRig = path.join(PUBLIC_DIR, 'model', 'rig.json');
+  if (fs.existsSync(defaultRig)) {
+    const m = JSON.parse(fs.readFileSync(defaultRig, 'utf-8'));
+    list.push({
+      id: 'default',
+      name: m.modelName || 'Mint Kemono (Demo)',
+      rigUrl: './model/rig.json',
+      partCount: m.parts?.length ?? 0,
+      zipUrl: '/api/models/default/zip',
+    });
+  }
+  if (fs.existsSync(MODELS_DIR)) {
+    for (const dirName of fs.readdirSync(MODELS_DIR).sort().reverse()) {
+      const rigPath = path.join(MODELS_DIR, dirName, 'rig.json');
+      if (fs.existsSync(rigPath)) {
+        try {
+          const m = JSON.parse(fs.readFileSync(rigPath, 'utf-8'));
+          list.push({
+            id: dirName,
+            name: m.modelName || dirName,
+            rigUrl: `./models/${dirName}/rig.json`,
+            partCount: m.parts?.length ?? 0,
+            zipUrl: `/api/models/${dirName}/zip`,
+          });
+        } catch {
+          // ignore malformed dir
+        }
+      }
+    }
+  }
+  return list;
+}
+
+function broadcast(job, event) {
+  job.events.push(event);
+  const payload = `data: ${JSON.stringify(event)}\n\n`;
+  for (const res of job.clients) {
+    try {
+      res.write(payload);
+    } catch {
+      // client closed
+    }
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    });
+    res.end();
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/health') {
+    return sendJson(res, 200, {
+      ok: true,
+      hasServerKey: Boolean(process.env.NB3_API_KEY),
+    });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/models') {
+    return sendJson(res, 200, { models: listAvailableModels() });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/decompose') {
+    try {
+      const raw = await readBody(req);
+      const body = JSON.parse(raw);
+      const { imageDataUrl, apiKey, apiUrl, modelName = '自定义角色', alreadyFront = true } = body;
+
+      const resolvedKey = (apiKey || process.env.NB3_API_KEY || '').trim();
+      if (!resolvedKey) {
+        return sendJson(res, 400, { error: '请填写 Nano Banana 3 API Key（或配置 NB3_API_KEY 环境变量）。' });
+      }
+      if (!imageDataUrl || typeof imageDataUrl !== 'string' || !imageDataUrl.includes('base64,')) {
+        return sendJson(res, 400, { error: '请上传有效的图片文件（PNG/JPG/WebP）。' });
+      }
+
+      const jobId = `char_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const jobDir = path.join(JOBS_TMP_DIR, jobId);
+      const targetModelDir = path.join(MODELS_DIR, jobId);
+      fs.mkdirSync(jobDir, { recursive: true });
+      fs.mkdirSync(targetModelDir, { recursive: true });
+
+      const mime = imageDataUrl.slice(5, imageDataUrl.indexOf(';'));
+      const ext = mime.includes('jpeg') || mime.includes('jpg') ? '.jpg' : mime.includes('webp') ? '.webp' : '.png';
+      const inputPath = path.join(jobDir, `input${ext}`);
+      const b64 = imageDataUrl.split('base64,')[1];
+      fs.writeFileSync(inputPath, Buffer.from(b64, 'base64'));
+
+      const job = {
+        id: jobId,
+        status: 'running',
+        events: [],
+        clients: new Set(),
+      };
+      jobs.set(jobId, job);
+
+      // Run async decomposition in background
+      runAutoDecompose({
+        inputPath,
+        outDir: jobDir,
+        apiKey: resolvedKey,
+        apiUrl: apiUrl || process.env.NB3_API_URL,
+        modelName,
+        alreadyFront: Boolean(alreadyFront),
+        concurrency: 3,
+        srcPrefix: `./models/${jobId}/parts`,
+        onProgress: (ev) => broadcast(job, ev),
+      })
+        .then((manifest) => {
+          // Copy generated model/ into public/models/<jobId>/ so Vite serves it immediately
+          fs.cpSync(path.join(jobDir, 'model'), targetModelDir, { recursive: true });
+          const verifySrc = path.join(jobDir, 'verify', 'verify_universal.png');
+          if (fs.existsSync(verifySrc)) {
+            fs.copyFileSync(verifySrc, path.join(targetModelDir, 'verify_universal.png'));
+          }
+          job.status = 'done';
+          broadcast(job, {
+            stage: 'complete',
+            jobId,
+            rigUrl: `./models/${jobId}/rig.json`,
+            zipUrl: `/api/models/${jobId}/zip`,
+            partCount: manifest.parts.length,
+            modelName: manifest.modelName,
+          });
+          for (const client of job.clients) client.end();
+          job.clients.clear();
+        })
+        .catch((err) => {
+          job.status = 'error';
+          broadcast(job, {
+            stage: 'error',
+            error: err instanceof Error ? err.message : String(err),
+          });
+          for (const client of job.clients) client.end();
+          job.clients.clear();
+        });
+
+      return sendJson(res, 200, { jobId });
+    } catch (err) {
+      return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  // SSE Progress Stream
+  const sseMatch = url.pathname.match(/^\/api\/jobs\/([^/]+)\/events$/);
+  if (req.method === 'GET' && sseMatch) {
+    const job = jobs.get(sseMatch[1]);
+    if (!job) return sendJson(res, 404, { error: 'Job not found' });
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'Access-Control-Allow-Origin': '*',
+    });
+    for (const ev of job.events) {
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    }
+    if (job.status === 'done' || job.status === 'error') {
+      res.end();
+      return;
+    }
+    job.clients.add(res);
+    req.on('close', () => job.clients.delete(res));
+    return;
+  }
+
+  // Download all parts as ZIP
+  const zipMatch = url.pathname.match(/^\/api\/models\/([^/]+)\/zip$/);
+  if (req.method === 'GET' && zipMatch) {
+    const id = zipMatch[1];
+    if (id.includes('..') || id.includes('/')) return sendJson(res, 400, { error: 'Invalid model id' });
+    const dir = id === 'default' ? path.join(PUBLIC_DIR, 'model') : path.join(MODELS_DIR, id);
+    if (!fs.existsSync(dir)) return sendJson(res, 404, { error: 'Model not found' });
+
+    res.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename="${id}-live2d-parts.zip"`,
+      'Access-Control-Allow-Origin': '*',
+    });
+    const zipProc = spawn('zip', ['-qr', '-', '.'], { cwd: dir });
+    zipProc.stdout.pipe(res);
+    zipProc.on('error', () => res.end());
+    return;
+  }
+
+  return sendJson(res, 404, { error: 'Not found' });
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`[NB3 Live2D Server] Listening on http://127.0.0.1:${PORT}`);
+});
