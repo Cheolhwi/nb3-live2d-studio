@@ -64,7 +64,7 @@ out vec4 outColor;
 
 void main() {
   if (u_mode == 1) {
-    outColor = vec4(0.30, 0.90, 0.72, 0.45);
+    outColor = vec4(0.08, 0.09, 0.12, 0.28);
     return;
   }
 
@@ -924,8 +924,10 @@ export class Live2DWebGLRenderer {
     gl.useProgram(this.program);
     gl.uniform2f(this.uCanvasSize, manifest.canvasWidth, manifest.canvasHeight);
     gl.uniform2f(this.uViewportSize, displayW, displayH);
-    gl.uniform1f(this.uZoom, options.zoom);
-    gl.uniform2f(this.uPan, options.panX, options.panY);
+    const expZoom = options.zoom * (1 - options.explode * 0.22);
+    const expPanY = options.panY - options.explode * 0.055;
+    gl.uniform1f(this.uZoom, expZoom);
+    gl.uniform2f(this.uPan, options.panX, expPanY);
 
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);

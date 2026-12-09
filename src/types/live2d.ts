@@ -131,7 +131,7 @@ export type StudioMode = 'cursor' | 'demo' | 'manual';
 
 export interface RenderOptions {
   showMeshWireframe: boolean;
-  backgroundStyle: 'studio' | 'dark' | 'transparent' | 'chroma';
+  backgroundStyle: 'paper' | 'soft' | 'grid' | 'dark';
   zoom: number;
   panX: number;
   panY: number;

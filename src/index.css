@@ -1,6 +1,40 @@
 @import "tailwindcss";
 
+:root {
+  color-scheme: light;
+  --paper: #ffffff;
+  --ink: #000000;
+  --grey: #86878c;
+  --soft: #f3f3f5;
+  --line: #dcdce0;
+
+  --sans: "Hanken Grotesk", "Helvetica Neue", Helvetica, Arial, "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --cjk: "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+
+  --fs: 12px;
+  --fs-s: 11px;
+  --pad: 44px;
+  --side: 112px;
+
+  --ease: cubic-bezier(0.7, 0, 0.2, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (max-width: 768px) {
+  :root {
+    --pad: 20px;
+    --side: 84px;
+  }
+}
+
 @layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    border-radius: 0 !important;
+  }
+
   html,
   body,
   #root {
@@ -9,36 +43,341 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: var(--fs);
+    line-height: 1;
+    font-feature-settings: "palt";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button,
+  input,
+  select {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: 0;
+    padding: 0;
+    margin: 0;
+  }
+
+  :focus-visible {
+    outline: 1px solid var(--ink);
+    outline-offset: 4px;
   }
 }
 
-.checker-bg {
-  background-color: #161b26;
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+.cjk-body {
+  font-family: var(--cjk);
+  font-size: var(--fs-s);
+  font-weight: 300;
+  line-height: 2;
+  color: var(--grey);
+  text-align: justify;
+}
+
+/* Editorial backgrounds */
+.bg-paper {
+  background: var(--paper);
+}
+
+.bg-soft {
+  background: var(--soft);
+}
+
+.bg-dark-gallery {
+  background: #141518;
+}
+
+.bg-checker-light {
+  background-color: #ffffff;
   background-image:
-    linear-gradient(45deg, #222938 25%, transparent 25%),
-    linear-gradient(-45deg, #222938 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #222938 75%),
-    linear-gradient(-45deg, transparent 75%, #222938 75%);
-  background-size: 20px 20px;
-  background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
+    linear-gradient(45deg, #f3f3f5 25%, transparent 25%),
+    linear-gradient(-45deg, #f3f3f5 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #f3f3f5 75%),
+    linear-gradient(-45deg, transparent 75%, #f3f3f5 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
 }
 
-.studio-bg {
-  background: radial-gradient(circle at 50% 35%, #23303d 0%, #111824 58%, #090d14 100%);
+/* Signature cheolhwi.space left-rail fade mask */
+@media (min-width: 640px) {
+  .mask-rail {
+    -webkit-mask-image: linear-gradient(
+      90deg,
+      transparent calc(var(--pad) + var(--side) + 12px),
+      #000 calc(var(--pad) + var(--side) + 104px)
+    );
+    mask-image: linear-gradient(
+      90deg,
+      transparent calc(var(--pad) + var(--side) + 12px),
+      #000 calc(var(--pad) + var(--side) + 104px)
+    );
+  }
 }
 
+/* View fade-in / fade-out transitions */
+@keyframes view-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.view-enter {
+  animation: view-fade-in 0.55s var(--ease) both;
+}
+
+/* Splash vertical hairline */
+.splash-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: var(--paper);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transition: opacity 0.7s var(--ease) 0.15s;
+}
+
+.splash-overlay.is-done {
+  opacity: 0;
+}
+
+.splash-line {
+  width: 1px;
+  height: 100dvh;
+  background: var(--line);
+  transform-origin: 50% 0%;
+  transition: transform 0.4s var(--ease-out);
+}
+
+/* Center reference hairline */
+.center-bar {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  background: var(--line);
+  pointer-events: none;
+  z-index: 1;
+  transition: opacity 0.45s var(--ease);
+}
+
+/* Left navigation row hit area & typography */
+.nav-row {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  width: 100%;
+  color: var(--grey);
+  cursor: pointer;
+  transition: color 0.25s;
+  text-align: left;
+  letter-spacing: -0.01em;
+}
+
+.nav-row::before {
+  content: "";
+  position: absolute;
+  inset: -6px -4px;
+}
+
+.nav-row:hover {
+  color: var(--ink);
+}
+
+.nav-row.is-active {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+/* Italic editorial action buttons (Older / Newer style) */
+.ed-toggle {
+  position: relative;
+  color: var(--grey);
+  cursor: pointer;
+  transition: color 0.25s;
+  letter-spacing: -0.01em;
+}
+
+.ed-toggle::before {
+  content: "";
+  position: absolute;
+  inset: -6px -4px;
+}
+
+.ed-toggle:hover {
+  color: var(--ink);
+}
+
+.ed-toggle.is-active {
+  color: var(--ink);
+  font-style: italic;
+}
+
+/* Sliding editorial title transition (cheolhwi.space .titles) */
+@keyframes title-slide-up {
+  from {
+    transform: translateY(110%);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0%);
+    opacity: 1;
+  }
+}
+
+.title-clip {
+  overflow: hidden;
+  line-height: 1.35;
+}
+
+.title-slide {
+  animation: title-slide-up 0.65s var(--ease-out) both;
+}
+
+/* Custom hairline range slider (zero rounded pills, pure Swiss 1px rail + black square thumb) */
+input[type="range"].hairline-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 16px;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].hairline-range:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+input[type="range"].hairline-range::-webkit-slider-runnable-track {
+  height: 1px;
+  background: var(--line);
+}
+
+input[type="range"].hairline-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 7px;
+  height: 7px;
+  background: var(--ink);
+  margin-top: -3px;
+  border: 0;
+  transition: transform 0.2s var(--ease-out);
+}
+
+input[type="range"].hairline-range:hover::-webkit-slider-thumb {
+  transform: scale(1.25);
+}
+
+input[type="range"].hairline-range::-moz-range-track {
+  height: 1px;
+  background: var(--line);
+}
+
+input[type="range"].hairline-range::-moz-range-thumb {
+  width: 7px;
+  height: 7px;
+  background: var(--ink);
+  border: 0;
+}
+
+/* Custom pointer-following label ("• Inspect", "• View") */
+.ed-cursor {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 80;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--fs);
+  color: var(--ink);
+  letter-spacing: -0.01em;
+  opacity: 0;
+  transition: opacity 0.2s;
+  will-change: transform;
+}
+
+.ed-cursor::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  background: var(--ink);
+  border-radius: 50% !important;
+  flex-shrink: 0;
+}
+
+.ed-cursor.is-visible {
+  opacity: 1;
+}
+
+/* Pointer-following hover preview (.peek) */
+.ed-peek {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 75;
+  pointer-events: none;
+  width: 156px;
+  height: 156px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  opacity: 0;
+  transition: opacity 0.25s;
+  will-change: transform;
+}
+
+.ed-peek.is-visible {
+  opacity: 1;
+}
+
+/* Swatch subtle inner frame */
+.swatch-box {
+  width: 44px;
+  height: 44px;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+}
+
+/* Minimal hair-thin scrollbar */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 4px;
+  height: 4px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.25);
-  border-radius: 9999px;
+  background: var(--line);
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.45);
+  background: var(--grey);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
