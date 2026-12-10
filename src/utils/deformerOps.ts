@@ -579,3 +579,172 @@ export function applyArtMeshBrushStrokeInPlace(
 
   return changed;
 }
+
+/**
+ * Returns a lookup map of live `baseDrawOrder` per partId (falling back to `part.zIndex`).
+ */
+export function getPartDrawOrderMap(
+  tree: DeformerTree | null,
+  parts: readonly Live2DPartMeta[]
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const p of parts) {
+    map.set(p.id, p.zIndex);
+  }
+  if (tree) {
+    for (const m of tree.artMeshes) {
+      if (Number.isFinite(m.baseDrawOrder)) {
+        map.set(m.partId, m.baseDrawOrder);
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Returns `parts` sorted in back-to-front draw order (ascending `baseDrawOrder`, stable tie-break).
+ */
+export function sortPartsBackToFront(
+  tree: DeformerTree | null,
+  parts: readonly Live2DPartMeta[]
+): Live2DPartMeta[] {
+  const orderMap = getPartDrawOrderMap(tree, parts);
+  return parts
+    .map((part, idx) => ({ part, idx, order: orderMap.get(part.id) ?? part.zIndex }))
+    .sort((a, b) => (a.order !== b.order ? a.order - b.order : a.idx - b.idx))
+    .map((entry) => entry.part);
+}
+
+function ensureArtMeshEntry(tree: DeformerTree, part: Live2DPartMeta): ArtMeshNode {
+  let mesh = tree.artMeshes.find((m) => m.partId === part.id);
+  if (!mesh) {
+    mesh = {
+      partId: part.id,
+      parentDeformerId: null,
+      baseDrawOrder: part.zIndex,
+      bindings: [],
+    };
+    tree.artMeshes.push(mesh);
+  }
+  return mesh;
+}
+
+function assignSequentialDrawOrders(
+  tree: DeformerTree,
+  orderedBackToFront: readonly Live2DPartMeta[]
+): void {
+  for (let i = 0; i < orderedBackToFront.length; i++) {
+    const mesh = ensureArtMeshEntry(tree, orderedBackToFront[i]);
+    mesh.baseDrawOrder = i;
+  }
+}
+
+/**
+ * Sets an explicit numeric `baseDrawOrder` for `partId` immutably.
+ */
+export function setPartDrawOrder(
+  tree: DeformerTree,
+  parts: readonly Live2DPartMeta[],
+  partId: string,
+  newOrder: number
+): DeformerTree | null {
+  if (!Number.isFinite(newOrder)) return null;
+  const part = parts.find((p) => p.id === partId);
+  if (!part) return null;
+  const clamped = Math.round(Math.max(-999, Math.min(999, newOrder)));
+  const current = tree.artMeshes.find((m) => m.partId === partId)?.baseDrawOrder ?? part.zIndex;
+  if (current === clamped) return null;
+
+  const nextTree = cloneDeformerTree(tree);
+  const mesh = ensureArtMeshEntry(nextTree, part);
+  mesh.baseDrawOrder = clamped;
+  return nextTree;
+}
+
+/**
+ * Moves a part up (toward front / higher drawOrder), down (toward back / lower drawOrder),
+ * to very front (`top`), or to very back (`bottom`), normalizing drawOrders sequentially
+ * so every single step immediately produces a visible stacking change with zero ties.
+ */
+export function movePartDrawOrder(
+  tree: DeformerTree,
+  parts: readonly Live2DPartMeta[],
+  partId: string,
+  direction: 'up' | 'down' | 'top' | 'bottom'
+): DeformerTree | null {
+  const ordered = sortPartsBackToFront(tree, parts);
+  const idx = ordered.findIndex((p) => p.id === partId);
+  if (idx < 0) return null;
+
+  let targetIdx = idx;
+  if (direction === 'up') targetIdx = Math.min(ordered.length - 1, idx + 1);
+  else if (direction === 'down') targetIdx = Math.max(0, idx - 1);
+  else if (direction === 'top') targetIdx = ordered.length - 1;
+  else if (direction === 'bottom') targetIdx = 0;
+
+  if (targetIdx === idx) return null;
+
+  const [moved] = ordered.splice(idx, 1);
+  ordered.splice(targetIdx, 0, moved);
+
+  const nextTree = cloneDeformerTree(tree);
+  assignSequentialDrawOrders(nextTree, ordered);
+  return nextTree;
+}
+
+/**
+ * Reorders `sourcePartId` relative to `targetPartId` in the front-to-back visual layer list:
+ * - `place === 'above'`: draw IN FRONT OF `targetPartId` (higher drawOrder)
+ * - `place === 'below'`: draw BEHIND `targetPartId` (lower drawOrder)
+ */
+export function reorderPartRelativeToTarget(
+  tree: DeformerTree,
+  parts: readonly Live2DPartMeta[],
+  sourcePartId: string,
+  targetPartId: string,
+  place: 'above' | 'below'
+): DeformerTree | null {
+  if (sourcePartId === targetPartId) return null;
+  const ordered = sortPartsBackToFront(tree, parts);
+  const srcIdx = ordered.findIndex((p) => p.id === sourcePartId);
+  const dstIdx = ordered.findIndex((p) => p.id === targetPartId);
+  if (srcIdx < 0 || dstIdx < 0) return null;
+
+  const [moved] = ordered.splice(srcIdx, 1);
+  const newDstIdx = ordered.findIndex((p) => p.id === targetPartId);
+  const insertIdx = place === 'above' ? newDstIdx + 1 : newDstIdx;
+  if (insertIdx === srcIdx) return null;
+
+  ordered.splice(insertIdx, 0, moved);
+  const nextTree = cloneDeformerTree(tree);
+  assignSequentialDrawOrders(nextTree, ordered);
+  return nextTree;
+}
+
+/**
+ * Restores every ArtMesh's `baseDrawOrder` back to the pristine rig's original order
+ * without discarding other deformer or keyform edits.
+ */
+export function resetAllDrawOrders(
+  tree: DeformerTree,
+  pristineTree: DeformerTree | null,
+  parts: readonly Live2DPartMeta[]
+): DeformerTree | null {
+  const pristineMap = getPartDrawOrderMap(pristineTree, parts);
+  const currentMap = getPartDrawOrderMap(tree, parts);
+  let changed = false;
+  for (const p of parts) {
+    if ((currentMap.get(p.id) ?? p.zIndex) !== (pristineMap.get(p.id) ?? p.zIndex)) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return null;
+
+  const nextTree = cloneDeformerTree(tree);
+  for (const p of parts) {
+    const mesh = ensureArtMeshEntry(nextTree, p);
+    mesh.baseDrawOrder = pristineMap.get(p.id) ?? p.zIndex;
+  }
+  return nextTree;
+}

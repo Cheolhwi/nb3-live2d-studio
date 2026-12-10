@@ -72,6 +72,8 @@ interface DeformerPanelProps {
   onDeleteDeformer: (deformerId: string) => void;
   onReparentDeformer: (deformerId: string, newParentId: string | null) => void;
   onReparentArtMesh: (partId: string, newParentDeformerId: string | null) => void;
+  onMoveArtMeshDrawOrder: (partId: string, direction: 'up' | 'down' | 'top' | 'bottom') => void;
+  onSetArtMeshDrawOrder: (partId: string, newOrder: number) => void;
   onAddDeformerBinding: (deformerId: string, paramIds: ParamId[]) => void;
   onRemoveDeformerBinding: (deformerId: string, bindingIndex: number) => void;
   onBeginGestureUndo: () => void;
@@ -166,6 +168,8 @@ export function DeformerPanel({
   onDeleteDeformer,
   onReparentDeformer,
   onReparentArtMesh,
+  onMoveArtMeshDrawOrder,
+  onSetArtMeshDrawOrder,
   onAddDeformerBinding,
   onRemoveDeformerBinding,
   onBeginGestureUndo,
@@ -1385,6 +1389,38 @@ export function DeformerPanel({
                   <span className="text-[var(--ink)]">
                     {meshVertDims.cols} × {meshVertDims.rows} ({meshVertDims.vertCount} 顶点)
                   </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0">绘制层级 (z)</span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onMoveArtMeshDrawOrder(selectedMeshNode.partId, 'down')}
+                      title="下移一层（更靠后）"
+                      className="w-6 h-6 border border-[var(--line)] hover:border-[var(--ink)] bg-paper text-[10px] text-[var(--ink)] cursor-pointer"
+                    >
+                      ↓
+                    </button>
+                    <input
+                      type="number"
+                      value={selectedMeshNode.baseDrawOrder}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          onSetArtMeshDrawOrder(selectedMeshNode.partId, v);
+                        }
+                      }}
+                      className="w-14 h-6 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[10px] text-center text-[var(--ink)] num"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onMoveArtMeshDrawOrder(selectedMeshNode.partId, 'up')}
+                      title="上移一层（更靠前）"
+                      className="w-6 h-6 border border-[var(--line)] hover:border-[var(--ink)] bg-paper text-[10px] text-[var(--ink)] cursor-pointer"
+                    >
+                      ↑
+                    </button>
+                  </div>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="shrink-0">父变形器</span>

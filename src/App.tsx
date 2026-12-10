@@ -26,6 +26,7 @@ import { Live2DWebGLRenderer } from './engine/webglRenderer';
 import { PartsStripView } from './components/PartsStripView';
 import { AutoDecomposeView } from './components/AutoDecomposeView';
 import { MotionPanel } from './components/MotionPanel';
+import { LayersPanel } from './components/LayersPanel';
 import { DeformerPanel, type SaveStatus } from './components/DeformerPanel';
 import {
   Live2DStage,
@@ -41,9 +42,14 @@ import {
   createDeformerNode,
   deleteDeformerNode,
   ensureArtMeshSculptBinding,
+  getPartDrawOrderMap,
+  movePartDrawOrder,
   removeParamBindingFromDeformer,
+  reorderPartRelativeToTarget,
   reparentArtMeshNode,
   reparentDeformerNode,
+  resetAllDrawOrders,
+  setPartDrawOrder,
 } from './utils/deformerOps';
 import {
   cloneDeformerTree,
@@ -161,8 +167,7 @@ export default function App() {
   const [showDeformerOverlay, setShowDeformerOverlay] = useState(false);
   const hasAutoOpenedOverlayRef = useRef(false);
 
-  // Layer search & Solo inspection
-  const [layerQuery, setLayerQuery] = useState('');
+  // Solo inspection
   const [soloPartId, setSoloPartId] = useState<string | null>(null);
   const [copiedHex, setCopiedHex] = useState<string | null>(null);
 
@@ -1411,10 +1416,71 @@ export default function App() {
     applyTreeSnapshot(restored, true);
   }, [pushUndoSnapshot, applyTreeSnapshot]);
 
+  const handleMovePartDrawOrder = useCallback(
+    (partId: string, direction: 'up' | 'down' | 'top' | 'bottom') => {
+      const curTree = deformerTreeRef.current;
+      const curManifest = manifestRef.current;
+      if (!curTree || !curManifest) return;
+      const nextTree = movePartDrawOrder(curTree, curManifest.parts, partId, direction);
+      if (!nextTree) return;
+      pushUndoSnapshot(cloneDeformerTree(curTree));
+      applyTreeSnapshot(nextTree, false);
+    },
+    [pushUndoSnapshot, applyTreeSnapshot]
+  );
+
+  const handleReorderPartDrawOrder = useCallback(
+    (sourcePartId: string, targetPartId: string, place: 'above' | 'below') => {
+      const curTree = deformerTreeRef.current;
+      const curManifest = manifestRef.current;
+      if (!curTree || !curManifest) return;
+      const nextTree = reorderPartRelativeToTarget(
+        curTree,
+        curManifest.parts,
+        sourcePartId,
+        targetPartId,
+        place
+      );
+      if (!nextTree) return;
+      pushUndoSnapshot(cloneDeformerTree(curTree));
+      applyTreeSnapshot(nextTree, false);
+    },
+    [pushUndoSnapshot, applyTreeSnapshot]
+  );
+
+  const handleSetPartDrawOrder = useCallback(
+    (partId: string, newOrder: number) => {
+      const curTree = deformerTreeRef.current;
+      const curManifest = manifestRef.current;
+      if (!curTree || !curManifest) return;
+      const nextTree = setPartDrawOrder(curTree, curManifest.parts, partId, newOrder);
+      if (!nextTree) return;
+      pushUndoSnapshot(cloneDeformerTree(curTree));
+      applyTreeSnapshot(nextTree, false);
+    },
+    [pushUndoSnapshot, applyTreeSnapshot]
+  );
+
+  const handleResetLayerOrders = useCallback(() => {
+    const curTree = deformerTreeRef.current;
+    const curManifest = manifestRef.current;
+    if (!curTree || !curManifest) return;
+    const nextTree = resetAllDrawOrders(curTree, initialDeformerTreeRef.current, curManifest.parts);
+    if (!nextTree) return;
+    pushUndoSnapshot(cloneDeformerTree(curTree));
+    applyTreeSnapshot(nextTree, false);
+  }, [pushUndoSnapshot, applyTreeSnapshot]);
+
   const handleExportRigJson = useCallback(() => {
     if (!manifest || !deformerTreeRef.current) return;
+    const orderMap = getPartDrawOrderMap(deformerTreeRef.current, manifest.parts);
+    const syncedParts = manifest.parts.map((p) => ({
+      ...p,
+      zIndex: orderMap.get(p.id) ?? p.zIndex,
+    }));
     const exported: RigManifest = {
       ...manifest,
+      parts: syncedParts,
       deformerTree: deformerTreeRef.current,
     };
     const blob = new Blob([JSON.stringify(exported, null, 2)], { type: 'application/json' });
@@ -1484,15 +1550,6 @@ export default function App() {
     () => PARAM_DEFINITIONS.filter((d) => d.group === activeParamGroup),
     [activeParamGroup]
   );
-
-  const filteredLayers = useMemo(() => {
-    if (!manifest) return [];
-    const q = layerQuery.trim().toLowerCase();
-    return manifest.parts
-      .slice()
-      .reverse()
-      .filter((p) => !q || p.nameZh.toLowerCase().includes(q) || p.id.toLowerCase().includes(q));
-  }, [manifest, layerQuery]);
 
   return (
     <div className="flex flex-col w-screen h-screen overflow-hidden bg-paper text-[var(--ink)] select-none">
@@ -1787,7 +1844,7 @@ export default function App() {
             selectedMeshBindingIndex={selectedMeshBindingIndex}
             selectedMeshKeyformIndex={selectedMeshKeyformIndex}
             brushConfig={brushConfig}
-            showDeformerOverlay={showDeformerOverlay}
+            showDeformerOverlay={inspectorTab === 'deformers' && showDeformerOverlay}
             treeVersion={deformerTreeVersion}
             onPanChange={(panX, panY) => setRenderOptions((o) => ({ ...o, panX, panY }))}
             onZoomDelta={(delta) =>
@@ -2073,110 +2130,48 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 3: LAYERS (Search + 24px Thumbnails + Solo + Show/Hide + Hover .peek) */}
+          {/* TAB 3: LAYERS (Drag-and-drop Z-Order + Up/Down + Exact Z + Solo + Show/Hide + Save) */}
           {inspectorTab === 'layers' && (
-            <div
-              className="flex-1 flex flex-col min-h-0"
-              onMouseMove={(e) => {
-                if (peekLayer.part) setPeekLayer((s) => ({ ...s, x: e.clientX, y: e.clientY }));
+            <LayersPanel
+              tree={deformerTree}
+              parts={manifest?.parts ?? []}
+              treeVersion={deformerTreeVersion}
+              partStates={partStates}
+              soloPartId={soloPartId}
+              canUndo={canUndo}
+              canRedo={canRedo}
+              isDirty={isDeformerDirty}
+              saveStatus={saveStatus}
+              saveMessage={saveMessage}
+              onToggleSolo={(partId) => setSoloPartId(soloPartId === partId ? null : partId)}
+              onToggleVisible={(partId) => {
+                setSoloPartId(null);
+                setPartStates((prev) => {
+                  const st = prev[partId] ?? { visible: true, opacity: 1 };
+                  return { ...prev, [partId]: { ...st, visible: !st.visible } };
+                });
               }}
-            >
-              <div className="p-3.5 border-b border-[var(--line)] space-y-2">
-                <input
-                  type="text"
-                  value={layerQuery}
-                  onChange={(e) => setLayerQuery(e.target.value)}
-                  placeholder="搜索图层名或 ID..."
-                  className="w-full h-8 px-2.5 bg-[var(--soft)] border border-[var(--line)] focus:border-[var(--ink)] focus:bg-paper focus:outline-none text-[12px]"
-                />
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-[var(--grey)] num">显示 {filteredLayers.length} 个部件</span>
-                  <div className="flex items-center gap-3">
-                    {soloPartId && (
-                      <button
-                        onClick={() => setSoloPartId(null)}
-                        className="text-[var(--ink)] font-bold underline cursor-pointer"
-                      >
-                        退出独显
-                      </button>
-                    )}
-                    <button
-                      onClick={() => {
-                        setSoloPartId(null);
-                        if (!manifest) return;
-                        const allOn: Record<string, { visible: boolean; opacity: number }> = {};
-                        for (const p of manifest.parts) allOn[p.id] = { visible: true, opacity: 1 };
-                        setPartStates(allOn);
-                      }}
-                      className="text-[var(--grey)] hover:text-[var(--ink)] underline cursor-pointer"
-                    >
-                      全部显示
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex-1 overflow-y-auto divide-y divide-[var(--line)]">
-                {filteredLayers.map((p) => {
-                  const st = partStates[p.id] ?? { visible: true, opacity: 1 };
-                  const isSolo = soloPartId === p.id;
-                  return (
-                    <div
-                      key={p.id}
-                      onMouseEnter={(e) => setPeekLayer({ part: p, x: e.clientX, y: e.clientY })}
-                      onMouseLeave={() => setPeekLayer((s) => ({ ...s, part: null }))}
-                      className={`flex items-center justify-between gap-2 px-3.5 py-2 hover:bg-[var(--soft)] transition-colors ${
-                        isSolo ? 'bg-[var(--soft)]' : ''
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-7 h-7 shrink-0 bg-checker-light border border-[var(--line)] flex items-center justify-center p-0.5">
-                          <img src={p.src} alt="" loading="lazy" className="max-w-full max-h-full object-contain" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className={`text-[12px] truncate ${st.visible ? 'text-[var(--ink)]' : 'text-[var(--muted)] line-through'}`}>
-                            {p.nameZh}
-                          </div>
-                          <div className="text-[10px] text-[var(--grey)] num truncate">
-                            z{String(p.zIndex).padStart(2, '0')} · {p.id}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          onClick={() => setSoloPartId(isSolo ? null : p.id)}
-                          className={`px-2 h-6 border text-[10px] cursor-pointer transition-colors ${
-                            isSolo
-                              ? 'border-[var(--ink)] bg-[var(--ink)] text-white'
-                              : 'border-[var(--line)] text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
-                          }`}
-                          title="单独高亮查看该部件"
-                        >
-                          独显
-                        </button>
-                        <button
-                          onClick={() => {
-                            setSoloPartId(null);
-                            setPartStates((prev) => ({
-                              ...prev,
-                              [p.id]: { ...st, visible: !st.visible },
-                            }));
-                          }}
-                          className={`px-2 h-6 border text-[10px] cursor-pointer transition-colors ${
-                            st.visible
-                              ? 'border-[var(--line)] bg-paper text-[var(--ink)] hover:border-[var(--ink)]'
-                              : 'border-[var(--line)] bg-[var(--soft)] text-[var(--muted)] hover:text-[var(--ink)]'
-                          }`}
-                        >
-                          {st.visible ? '显' : '隐'}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+              onShowAll={() => {
+                setSoloPartId(null);
+                if (!manifest) return;
+                const allOn: Record<string, { visible: boolean; opacity: number }> = {};
+                for (const p of manifest.parts) allOn[p.id] = { visible: true, opacity: 1 };
+                setPartStates(allOn);
+              }}
+              onExitSolo={() => setSoloPartId(null)}
+              onMoveLayer={handleMovePartDrawOrder}
+              onReorderLayer={handleReorderPartDrawOrder}
+              onSetLayerOrder={handleSetPartDrawOrder}
+              onResetLayerOrders={handleResetLayerOrders}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onSaveToDisk={handleSaveDeformerTreeToDisk}
+              onPeekEnter={(part, x, y) => setPeekLayer({ part, x, y })}
+              onPeekMove={(x, y) => {
+                if (peekLayer.part) setPeekLayer((s) => ({ ...s, x, y }));
+              }}
+              onPeekLeave={() => setPeekLayer((s) => ({ ...s, part: null }))}
+            />
           )}
 
           {/* TAB 4: PHYSICS */}
@@ -2277,6 +2272,8 @@ export default function App() {
               onDeleteDeformer={handleDeleteDeformer}
               onReparentDeformer={handleReparentDeformer}
               onReparentArtMesh={handleReparentArtMesh}
+              onMoveArtMeshDrawOrder={handleMovePartDrawOrder}
+              onSetArtMeshDrawOrder={handleSetPartDrawOrder}
               onAddDeformerBinding={handleAddDeformerBinding}
               onRemoveDeformerBinding={handleRemoveDeformerBinding}
               onBeginGestureUndo={handleBeginGestureUndo}
@@ -2296,9 +2293,12 @@ export default function App() {
       <div
         className={`ed-peek ${peekLayer.part ? 'is-visible' : ''}`}
         style={{
-          transform: `translate3d(${Math.max(20, peekLayer.x - 190)}px, ${Math.min(
+          transform: `translate3d(${Math.max(
+            20,
+            Math.min(window.innerWidth - 472, peekLayer.x - 190)
+          )}px, ${Math.min(
             window.innerHeight - 190,
-            Math.max(20, peekLayer.y - 82)
+            Math.max(56, peekLayer.y - 82)
           )}px, 0)`,
         }}
       >

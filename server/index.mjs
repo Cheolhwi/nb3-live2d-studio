@@ -344,6 +344,19 @@ const server = http.createServer(async (req, res) => {
       fs.writeFileSync(`${rigPath}.bak`, existingRaw, 'utf-8');
 
       rig.deformerTree = deformerTree;
+      if (Array.isArray(rig.parts)) {
+        const orderMap = new Map();
+        for (const am of deformerTree.artMeshes) {
+          if (am && typeof am.partId === 'string' && typeof am.baseDrawOrder === 'number' && Number.isFinite(am.baseDrawOrder)) {
+            orderMap.set(am.partId, am.baseDrawOrder);
+          }
+        }
+        for (const p of rig.parts) {
+          if (orderMap.has(p.id)) {
+            p.zIndex = orderMap.get(p.id);
+          }
+        }
+      }
       const serialized = JSON.stringify(rig, null, 2);
       const tmpPath = `${rigPath}.tmp.${process.pid}`;
       try {

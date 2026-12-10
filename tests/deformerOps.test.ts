@@ -19,9 +19,14 @@ import {
   ensureArtMeshSculptBinding,
   generateUniqueDeformerId,
   isDescendantDeformer,
+  movePartDrawOrder,
   removeParamBindingFromDeformer,
+  reorderPartRelativeToTarget,
   reparentArtMeshNode,
   reparentDeformerNode,
+  resetAllDrawOrders,
+  setPartDrawOrder,
+  sortPartsBackToFront,
 } from '../src/utils/deformerOps';
 
 interface TestResult {
@@ -540,6 +545,33 @@ runTest('applyArtMeshBrushStrokeInPlace push, smooth, and erase math', () => {
   assertClose(binding.keyforms[0].dy![12], -13 * 0.55, 1e-9, 'erase center dy decays by 1 - w*0.45');
   // Neighbor v=11 at dist=50 > radius=40 must stay untouched
   assertClose(binding.keyforms[0].dx![11], expectedNeighborSmooth, 1e-9, 'erase outside radius untouched');
+});
+
+// 8. Layer DrawOrder operations (move up/down, drag reorder, set exact z, reset)
+runTest('movePartDrawOrder, reorderPartRelativeToTarget, setPartDrawOrder, and resetAllDrawOrders', () => {
+  const base = makeSampleTree(); // bg_prop=1, face_base=10, ear_L=20
+  const parts = [
+    { ...makePartMeta('bg_prop', 4, 4), zIndex: 1 },
+    { ...makePartMeta('face_base', 4, 4), zIndex: 10 },
+    { ...makePartMeta('ear_L', 4, 4), zIndex: 20 },
+  ];
+
+  const movedUp = movePartDrawOrder(base, parts, 'bg_prop', 'up')!;
+  assert(movedUp !== null, 'bg_prop moves up');
+  const orderAfterUp = sortPartsBackToFront(movedUp, parts).map((p) => p.id);
+  assert(JSON.stringify(orderAfterUp) === JSON.stringify(['face_base', 'bg_prop', 'ear_L']), `unexpected order ${orderAfterUp}`);
+
+  const draggedTop = reorderPartRelativeToTarget(movedUp, parts, 'face_base', 'ear_L', 'above')!;
+  const orderAfterDrag = sortPartsBackToFront(draggedTop, parts).map((p) => p.id);
+  assert(JSON.stringify(orderAfterDrag) === JSON.stringify(['bg_prop', 'ear_L', 'face_base']), `unexpected drag order ${orderAfterDrag}`);
+
+  const exactSet = setPartDrawOrder(draggedTop, parts, 'bg_prop', 50)!;
+  assert(exactSet.artMeshes.find((m) => m.partId === 'bg_prop')!.baseDrawOrder === 50, 'exact drawOrder applied');
+
+  const restored = resetAllDrawOrders(exactSet, base, parts)!;
+  assert(restored.artMeshes.find((m) => m.partId === 'bg_prop')!.baseDrawOrder === 1, 'restored bg_prop order');
+  assert(restored.artMeshes.find((m) => m.partId === 'face_base')!.baseDrawOrder === 10, 'restored face_base order');
+  assert(restored.artMeshes.find((m) => m.partId === 'ear_L')!.baseDrawOrder === 20, 'restored ear_L order');
 });
 
 let failed = 0;
