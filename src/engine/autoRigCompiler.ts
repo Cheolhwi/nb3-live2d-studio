@@ -1,5 +1,6 @@
 import type {
   ArtMeshNode,
+  ArtMeshSkinning,
   DeformerNode,
   DeformerTree,
   MeshKeyform,
@@ -270,6 +271,76 @@ function build1DBezierRowGrid(
   return { dx, dy };
 }
 
+function buildVerticalSpineSkinning(
+  part: Live2DPartMeta,
+  _pelvisY: number,
+  waistY: number,
+  chestY: number
+): ArtMeshSkinning {
+  const cols = Math.max(2, part.meshCols);
+  const rows = Math.max(2, part.meshRows);
+  const vertCount = (cols + 1) * (rows + 1);
+  const influencesPerVertex = 2;
+  const boneIndices = new Array<number>(vertCount * influencesPerVertex);
+  const boneWeights = new Array<number>(vertCount * influencesPerVertex);
+
+  // Joint-anchored segment blending:
+  // - Below waistY: 100% pelvis (prevents seesaw inversion below the waist pivot)
+  // - [chestY, waistY]: C1 smoothstep pelvis -> waist strictly above waistY
+  // - [chestTopY, chestY]: C1 smoothstep waist -> chest strictly above chestY
+  // - Above chestTopY: 100% chest (seam-locked to D_neck & shoulder pivots)
+  const chestTopY = chestY - Math.max(24, (waistY - chestY) * 0.85);
+
+  let ptr = 0;
+  for (let r = 0; r <= rows; r++) {
+    const v = r / rows;
+    const y = part.bounds.y + v * part.bounds.h;
+    let i0: number;
+    let i1: number;
+    let w0: number;
+    let w1: number;
+
+    if (y <= chestTopY) {
+      i0 = 2;
+      i1 = 1;
+      w0 = 1;
+      w1 = 0;
+    } else if (y < chestY) {
+      const t = smoothstep(chestY, chestTopY, y);
+      w0 = r4(t);
+      w1 = r4(1 - w0);
+      i0 = 2;
+      i1 = 1;
+    } else if (y < waistY) {
+      const t = smoothstep(waistY, chestY, y);
+      w0 = r4(t);
+      w1 = r4(1 - w0);
+      i0 = 1;
+      i1 = 0;
+    } else {
+      i0 = 0;
+      i1 = 1;
+      w0 = 1;
+      w1 = 0;
+    }
+
+    for (let c = 0; c <= cols; c++) {
+      boneIndices[ptr] = i0;
+      boneIndices[ptr + 1] = i1;
+      boneWeights[ptr] = w0;
+      boneWeights[ptr + 1] = w1;
+      ptr += 2;
+    }
+  }
+
+  return {
+    boneIds: ['D_spine_pelvis', 'D_spine_waist', 'D_spine_chest'],
+    influencesPerVertex,
+    boneIndices,
+    boneWeights,
+  };
+}
+
 /**
  * Compiles any `RigManifest` into a complete Live2D `DeformerTree`.
  */
@@ -473,7 +544,55 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
   addDeformer(bodySwayDef);
 
   // =========================================================================
-  // 2. TORSO, JACKET, TAIL, ACCESSORIES (under D_body_sway)
+  // 1B. 3-BONE SPINE CHAIN (D_spine_pelvis -> D_spine_waist -> D_spine_chest)
+  // Neutral identity keyforms keep neutral pose & all built-in motions 0.000 px
+  // identical while enabling direct AI-motion boneOverrides & LBS torso skinning.
+  // =========================================================================
+
+  const jacketPartRef = partMap.get('jacket_torso');
+  const bodyInnerPartRef = partMap.get('body_inner');
+  const torsoBottom = jacketPartRef
+    ? jacketPartRef.bounds.y + jacketPartRef.bounds.h
+    : bodyInnerPartRef
+      ? Math.min(bodyPivotY, bodyInnerPartRef.bounds.y + bodyInnerPartRef.bounds.h)
+      : bodyPivotY;
+  const torsoH = Math.max(60, torsoBottom - neckBase0Y);
+  const spinePelvisY = torsoBottom - torsoH * 0.28;
+  const spineWaistY = torsoBottom - torsoH * 0.54;
+  const spineChestY = neckBase0Y + (torsoBottom - neckBase0Y) * 0.22;
+
+  addDeformer({
+    id: 'D_spine_pelvis',
+    type: 'rotation',
+    name: 'Spine Pelvis',
+    nameZh: '脊柱骨盆关节',
+    parentId: 'D_body_sway',
+    origin: [r3(W * 0.5), r3(spinePelvisY)],
+    bindings: [],
+  });
+
+  addDeformer({
+    id: 'D_spine_waist',
+    type: 'rotation',
+    name: 'Spine Waist',
+    nameZh: '脊柱腰部关节',
+    parentId: 'D_spine_pelvis',
+    origin: [r3(W * 0.5), r3(spineWaistY)],
+    bindings: [],
+  });
+
+  addDeformer({
+    id: 'D_spine_chest',
+    type: 'rotation',
+    name: 'Spine Chest',
+    nameZh: '脊柱胸腔关节',
+    parentId: 'D_spine_waist',
+    origin: [r3(W * 0.5), r3(spineChestY)],
+    bindings: [],
+  });
+
+  // =========================================================================
+  // 2. TORSO, JACKET, TAIL, ACCESSORIES (under D_body_sway / D_spine_*)
   // =========================================================================
 
   const tailPart = partMap.get('tail');
@@ -485,7 +604,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
       type: 'rotation',
       name: 'Tail Root Pivot',
       nameZh: '尾巴根部旋转器',
-      parentId: 'D_body_sway',
+      parentId: 'D_spine_pelvis',
       origin: [r3(rootX), r3(rootY)],
       bindings: [
         {
@@ -634,6 +753,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
       partId: 'body_inner',
       parentDeformerId: 'D_body_inner',
       baseDrawOrder: bodyInnerPart.zIndex,
+      skinning: buildVerticalSpineSkinning(bodyInnerPart, spinePelvisY, spineWaistY, spineChestY),
       bindings: [],
     });
   }
@@ -695,6 +815,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
       partId: 'jacket_torso',
       parentDeformerId: 'D_jacket',
       baseDrawOrder: jacketPart.zIndex,
+      skinning: buildVerticalSpineSkinning(jacketPart, spinePelvisY, spineWaistY, spineChestY),
       bindings: [],
     });
   }
@@ -708,7 +829,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
       type: 'rotation',
       name: 'Hip Bag Pivot',
       nameZh: '腰包悬挂旋转器',
-      parentId: 'D_body_sway',
+      parentId: 'D_spine_pelvis',
       origin: [r3(rootX), r3(rootY)],
       bindings: [
         {
@@ -766,7 +887,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
       type: 'rotation',
       name: 'Camera Strap Pivot',
       nameZh: '相机背带旋转器',
-      parentId: 'D_body_sway',
+      parentId: 'D_spine_chest',
       origin: [r3(rootX), r3(rootY)],
       bindings: [
         {
@@ -822,6 +943,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
     const labelZh = isLeft ? '左' : '右';
     const armParam: ParamId = isLeft ? 'ParamArmL' : 'ParamArmR';
     const bendParam: ParamId = isLeft ? 'ParamArmLBend' : 'ParamArmRBend';
+    const wristParam: ParamId = isLeft ? 'ParamWristL' : 'ParamWristR';
     const handSwingParam: ParamId = isLeft ? 'ParamHandLSwing' : 'ParamHandRSwing';
 
     const shX = joint.shoulder[0] * W;
@@ -864,7 +986,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
       type: 'rotation',
       name: `${labelEn} Upper Arm`,
       nameZh: `${labelZh}上臂关节`,
-      parentId: 'D_body_sway',
+      parentId: 'D_spine_chest',
       origin: [r3(shX), r3(shY)],
       bindings: [
         {
@@ -948,6 +1070,12 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
           paramIds: [handSwingParam],
           keyValues: [[-1, 0, 1]],
           keyforms: [-1, 0, 1].map((hs) => rotKf(0, 0, hs * 0.24 * sideSign * RAD_TO_DEG)),
+        },
+        {
+          id: `hand${side}_wrist_rot`,
+          paramIds: [wristParam],
+          keyValues: [[-1, 0, 1]],
+          keyforms: [-1, 0, 1].map((w) => rotKf(0, 0, w * 40 * sideSign)),
         },
         {
           id: `hand${side}_wave_express`,
@@ -1151,7 +1279,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
         type: 'rotation',
         name: `${labelEn} Arm (Legacy)`,
         nameZh: `${labelZh}臂旋转器`,
-        parentId: 'D_body_sway',
+        parentId: 'D_spine_chest',
         origin: [r3(shX), r3(shY)],
         bindings: [
           {
@@ -1247,7 +1375,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
         type: 'rotation',
         name: `${labelEn} Raised Arm (Legacy)`,
         nameZh: `${labelZh}抬臂旋转器`,
-        parentId: 'D_body_sway',
+        parentId: 'D_spine_chest',
         origin: [r3(shX), r3(shY)],
         bindings: [
           {
@@ -1330,7 +1458,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
   }
 
   // =========================================================================
-  // 4. NECK & HEAD 9-AXIS SPHERICAL DEFORMER TREE (under D_body_sway)
+  // 4. NECK & HEAD 9-AXIS SPHERICAL DEFORMER TREE (under D_spine_chest)
   // =========================================================================
 
   const neckVecY0 = headBase0Y - neckBase0Y;
@@ -1340,7 +1468,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
     type: 'rotation',
     name: 'Neck Pivot',
     nameZh: '颈部旋转器',
-    parentId: 'D_body_sway',
+    parentId: 'D_spine_chest',
     origin: [r3(neckBase0X), r3(neckBase0Y)],
     bindings: [
       {
@@ -2745,6 +2873,18 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
     const mouthClosedPart = partMap.get('mouth_closed');
     if (mouthClosedPart) {
       const closedOpenTicks = [0, 0.02, 0.05, 0.08, 0.09, 1.0];
+      const closedCloseTicks = [0, 1];
+      const closedOpenKfs: MeshKeyform[] = [];
+      for (const open of closedOpenTicks) {
+        for (const close of closedCloseTicks) {
+          const baseScaleY = Math.max(0.55, 1 - smoothstep(0.02, 0.09, open) * 0.35);
+          const baseOp = 1 - smoothstep(0.02, 0.08, open);
+          closedOpenKfs.push({
+            scaleY: r4(close > 0.5 ? Math.max(baseScaleY, 0.85) : baseScaleY),
+            opacity: r4(close > 0.5 ? 1 : baseOp),
+          });
+        }
+      }
       setArtMesh({
         partId: 'mouth_closed',
         parentDeformerId: 'D_mouth_root',
@@ -2753,12 +2893,9 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
         bindings: [
           {
             id: 'mouth_closed_open',
-            paramIds: ['ParamMouthOpenY'],
-            keyValues: [closedOpenTicks],
-            keyforms: closedOpenTicks.map((open) => ({
-              scaleY: r4(Math.max(0.55, 1 - smoothstep(0.02, 0.09, open) * 0.35)),
-              opacity: r4(1 - smoothstep(0.02, 0.08, open)),
-            })),
+            paramIds: ['ParamMouthOpenY', 'ParamMouthClose'],
+            keyValues: [closedOpenTicks, closedCloseTicks],
+            keyforms: closedOpenKfs,
           },
           {
             id: 'mouth_closed_form',
@@ -2854,6 +2991,16 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
               { scaleX: 0.535, scaleY: 0.88 },
             ],
           },
+          {
+            id: `${partId}_close`,
+            paramIds: ['ParamMouthClose'],
+            keyValues: [[0, 0.5, 1]],
+            keyforms: [
+              { scaleY: 1, opacity: 1 },
+              { scaleY: 0.45, opacity: 0.6 },
+              { scaleY: 0.08, opacity: 0 },
+            ],
+          },
           makeMouthPoutMaskBinding(`${partId}_pout_fade`, false),
           makeMouthXSkewBinding(`${partId}_x_skew`),
         ],
@@ -2911,6 +3058,16 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
             keyValues: [[0, 1]],
             keyforms: [{ scaleX: 1 }, { scaleX: 0.535 }],
           },
+          {
+            id: 'mouth_teeth_close',
+            paramIds: ['ParamMouthClose'],
+            keyValues: [[0, 0.4, 1]],
+            keyforms: [
+              { scaleY: 1, opacity: 1 },
+              { scaleY: 0.45, opacity: 0.35 },
+              { scaleY: 0.1, opacity: 0 },
+            ],
+          },
           makeMouthPoutMaskBinding('mouth_teeth_pout_fade', false, true),
           makeMouthXSkewBinding('mouth_teeth_x_skew'),
         ],
@@ -2919,6 +3076,29 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
 
     const tonguePart = partMap.get('mouth_tongue');
     if (tonguePart) {
+      const tongueOutTicks = [0, 1];
+      const tongueOpenKfs: MeshKeyform[] = [];
+      for (const open of mouthOpenTicks) {
+        const c = Math.pow(open, 0.88);
+        const baseTy = alignShift(open) + c * 1.8;
+        const baseScaleY = Math.max(0.05, 0.07 + c * 0.98);
+        const baseOp = smoothstep(0.02, 0.09, open);
+        for (const tOut of tongueOutTicks) {
+          if (tOut === 0) {
+            tongueOpenKfs.push({
+              ty: r3(baseTy),
+              scaleY: r4(baseScaleY),
+              opacity: r4(baseOp),
+            });
+          } else {
+            tongueOpenKfs.push({
+              ty: r3(baseTy + 10.0),
+              scaleY: r4(Math.max(0.75, baseScaleY) * 1.28),
+              opacity: 1,
+            });
+          }
+        }
+      }
       setArtMesh({
         partId: 'mouth_tongue',
         parentDeformerId: 'D_mouth_root',
@@ -2927,16 +3107,19 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
         bindings: [
           {
             id: 'mouth_tongue_open',
-            paramIds: ['ParamMouthOpenY'],
-            keyValues: [mouthOpenTicks],
-            keyforms: mouthOpenTicks.map((open) => {
-              const c = Math.pow(open, 0.88);
-              return {
-                ty: r3(alignShift(open) + c * 1.8),
-                scaleY: r4(Math.max(0.05, 0.07 + c * 0.98)),
-                opacity: r4(smoothstep(0.02, 0.09, open)),
-              };
-            }),
+            paramIds: ['ParamMouthOpenY', 'ParamTongueOut'],
+            keyValues: [mouthOpenTicks, tongueOutTicks],
+            keyforms: tongueOpenKfs,
+          },
+          {
+            id: 'mouth_tongue_close',
+            paramIds: ['ParamMouthClose'],
+            keyValues: [[0, 0.5, 1]],
+            keyforms: [
+              { scaleY: 1, opacity: 1 },
+              { scaleY: 0.45, opacity: 0.5 },
+              { scaleY: 0.08, opacity: 0 },
+            ],
           },
           {
             id: 'mouth_tongue_form',

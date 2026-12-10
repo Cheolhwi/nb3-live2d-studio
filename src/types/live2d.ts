@@ -2,6 +2,9 @@ import type { DeformerTree } from './deformerTree';
 
 export type {
   ArtMeshNode,
+  ArtMeshSkinning,
+  BoneOverride,
+  BoneOverrideMap,
   DeformerNode,
   DeformerTree,
   MeshKeyform,
@@ -36,6 +39,8 @@ export type ParamId =
   | 'ParamMouthFunnel'
   | 'ParamMouthPucker'
   | 'ParamMouthX'
+  | 'ParamMouthClose'
+  | 'ParamTongueOut'
   | 'ParamCheekPuff'
   | 'ParamCheek'
   | 'ParamBodyAngleX'
@@ -46,6 +51,8 @@ export type ParamId =
   | 'ParamBodyOffsetY'
   | 'ParamArmLBend'
   | 'ParamArmRBend'
+  | 'ParamWristL'
+  | 'ParamWristR'
   | 'ParamBreath'
   // Physics3 Multi-Stage Pendulum Outputs
   | 'ParamHairFront'
@@ -213,6 +220,13 @@ export interface MotionTrack {
   fadeOut?: number;
 }
 
+export interface BoneOverrideTrack {
+  deformerId: string;
+  channel: 'tx' | 'ty' | 'angleDeg' | 'scaleX' | 'scaleY';
+  mode?: 'add' | 'override';
+  keyframes: MotionKeyframe[];
+}
+
 export interface MotionClip {
   id: string;
   name: string;
@@ -222,7 +236,9 @@ export interface MotionClip {
   fadeIn: number;
   fadeOut: number;
   tracks: MotionTrack[];
+  boneOverrideTracks?: BoneOverrideTrack[];
   source?: 'builtin' | 'motion3';
+  sourceFormat?: 'builtin' | 'motion3' | 'bvh' | 'kimodo' | 'arkit';
 }
 
 export interface MotionPlaybackState {
@@ -263,6 +279,8 @@ export const PARAM_DEFINITIONS: ParamDefinition[] = [
   { id: 'ParamMouthFunnel', label: 'Mouth Funnel (O)', labelZh: '圆唇 (O)', group: 'mouth', min: 0, max: 1, defaultValue: 0, step: 0.01 },
   { id: 'ParamMouthPucker', label: 'Mouth Pucker (U)', labelZh: '嘟嘴 (U)', group: 'mouth', min: 0, max: 1, defaultValue: 0, step: 0.01 },
   { id: 'ParamMouthX', label: 'Mouth X', labelZh: '嘴角偏移', group: 'mouth', min: -1, max: 1, defaultValue: 0, step: 0.01 },
+  { id: 'ParamMouthClose', label: 'Mouth Close (M/B/P)', labelZh: '双唇抿合 (M/B/P)', group: 'mouth', min: 0, max: 1, defaultValue: 0, step: 0.01 },
+  { id: 'ParamTongueOut', label: 'Tongue Out', labelZh: '吐舌', group: 'mouth', min: 0, max: 1, defaultValue: 0, step: 0.01 },
   { id: 'ParamCheekPuff', label: 'Cheek Puff', labelZh: '鼓腮', group: 'mouth', min: 0, max: 1, defaultValue: 0, step: 0.01 },
   { id: 'ParamCheek', label: 'Cheek Blush', labelZh: '脸颊红晕', group: 'mouth', min: 0, max: 1, defaultValue: 0.22, step: 0.01 },
 
@@ -275,6 +293,8 @@ export const PARAM_DEFINITIONS: ParamDefinition[] = [
   { id: 'ParamBodyOffsetY', label: 'Body Bounce Y', labelZh: '身体起伏', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
   { id: 'ParamArmLBend', label: 'Left Forearm Bend', labelZh: '左前臂微弯', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
   { id: 'ParamArmRBend', label: 'Right Forearm Bend', labelZh: '右前臂微弯', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
+  { id: 'ParamWristL', label: 'Left Wrist Rotate', labelZh: '左手腕旋转', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
+  { id: 'ParamWristR', label: 'Right Wrist Rotate', labelZh: '右手腕旋转', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
   { id: 'ParamBreath', label: 'Breath', labelZh: '呼吸', group: 'body', min: 0, max: 1, defaultValue: 0.5, step: 0.01 },
 
   // Physics Outputs

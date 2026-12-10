@@ -1,4 +1,4 @@
-import type { ArtMeshNode, DeformerTree } from '../types/deformerTree';
+import type { ArtMeshNode, BoneOverrideMap, DeformerTree } from '../types/deformerTree';
 import type { Live2DPartMeta, ParamValues, RenderOptions, RigManifest } from '../types/live2d';
 import { compileAutoDeformerTree } from './autoRigCompiler';
 import {
@@ -544,7 +544,12 @@ export class Live2DWebGLRenderer {
     }
   }
 
-  public render(params: ParamValues, options: RenderOptions, _timeSec?: number): void {
+  public render(
+    params: ParamValues,
+    options: RenderOptions,
+    _timeSec = 0,
+    boneOverrides?: BoneOverrideMap
+  ): void {
     const gl = this.gl;
     const manifest = this.manifest;
     const tree = this.deformerTree;
@@ -594,7 +599,7 @@ export class Live2DWebGLRenderer {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
     // 1. Evaluate all deformers in the tree ONCE per frame
-    const evalTree = evaluateDeformerStates(tree, params);
+    const evalTree = evaluateDeformerStates(tree, params, boneOverrides);
     this.latestEvalStates = evalTree;
 
     // 2. Evaluate EVERY ArtMesh BEFORE drawing (ensures all clipBy masks are ready)
