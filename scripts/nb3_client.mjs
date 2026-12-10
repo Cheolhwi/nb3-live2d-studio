@@ -27,11 +27,17 @@ export async function callNb3({
   responseFormat = 'binary',
   retries = 3,
 }) {
-  const apiKey = process.env.NB3_API_KEY;
+  const rawKey = (process.env.NB3_API_KEY || '').trim().replace(/^Bearer\s+/i, '');
   const apiUrl = process.env.NB3_API_URL || DEFAULT_API_URL;
-  if (!apiKey) {
-    throw new Error('Missing NB3_API_KEY environment variable.');
+  if (!rawKey) {
+    throw new Error('缺少 NB3_API_KEY，请在页面输入框或环境变量中填写真实的 Nano Banana 3 API Key。');
   }
+  if (!/^[\x21-\x7E]+$/.test(rawKey)) {
+    throw new Error(
+      'NB3_API_KEY 包含中文或非法字符（不能放入 HTTP Authorization 请求头）。请检查是否误将示例占位符如「你的Key」直接作为环境变量启动，并替换为真实的 ASCII API Key。'
+    );
+  }
+  const apiKey = rawKey;
 
   const body = {
     mode,

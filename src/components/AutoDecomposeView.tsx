@@ -234,7 +234,7 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
           <div className="p-4 border border-[var(--ink)] bg-[var(--soft)] text-[12px] space-y-1.5">
             <div className="font-bold text-[var(--ink)]">当前为纯静态前端模式，启动本地拆件后端即可一键上传拆分：</div>
             <div className="text-[var(--grey)]">
-              在终端执行：<code className="px-1.5 py-0.5 bg-paper border border-[var(--line)] text-[var(--ink)]">NB3_API_KEY="你的Key" npm run studio</code>，然后刷新本页面。
+              在终端执行：<code className="px-1.5 py-0.5 bg-paper border border-[var(--line)] text-[var(--ink)]">NB3_API_KEY="YOUR_API_KEY" npm run studio</code>，然后刷新本页面。
             </div>
           </div>
         )}

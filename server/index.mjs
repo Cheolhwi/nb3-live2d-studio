@@ -117,9 +117,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/health') {
+    const envKey = (process.env.NB3_API_KEY || '').trim().replace(/^Bearer\s+/i, '');
+    const validEnvKey = Boolean(envKey && /^[\x21-\x7E]+$/.test(envKey));
     return sendJson(res, 200, {
       ok: true,
-      hasServerKey: Boolean(process.env.NB3_API_KEY),
+      hasServerKey: validEnvKey,
+      invalidServerKey: Boolean(envKey && !validEnvKey),
     });
   }
 
@@ -133,9 +136,14 @@ const server = http.createServer(async (req, res) => {
       const body = JSON.parse(raw);
       const { imageDataUrl, apiKey, apiUrl, modelName = '自定义角色', alreadyFront = true } = body;
 
-      const resolvedKey = (apiKey || process.env.NB3_API_KEY || '').trim();
+      const resolvedKey = (apiKey || process.env.NB3_API_KEY || '').trim().replace(/^Bearer\s+/i, '');
       if (!resolvedKey) {
         return sendJson(res, 400, { error: '请填写 Nano Banana 3 API Key（或配置 NB3_API_KEY 环境变量）。' });
+      }
+      if (!/^[\x21-\x7E]+$/.test(resolvedKey)) {
+        return sendJson(res, 400, {
+          error: 'API Key 格式无效：包含中文或非 ASCII 字符（请检查是否误填了占位符「你的Key」，需填写真实的 API Key）。',
+        });
       }
       if (!imageDataUrl || typeof imageDataUrl !== 'string' || !imageDataUrl.includes('base64,')) {
         return sendJson(res, 400, { error: '请上传有效的图片文件（PNG/JPG/WebP）。' });
