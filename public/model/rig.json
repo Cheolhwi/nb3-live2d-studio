@@ -104,10 +104,10 @@
       "meshRows": 16,
       "src": "./model/parts/arm_R_raised.png",
       "bounds": {
-        "x": 88,
-        "y": 291,
-        "w": 252,
-        "h": 409
+        "x": 97,
+        "y": 249,
+        "w": 248,
+        "h": 394
       },
       "visible": true,
       "opacity": 1
@@ -148,10 +148,10 @@
       "meshRows": 16,
       "src": "./model/parts/arm_L_raised.png",
       "bounds": {
-        "x": 537,
-        "y": 291,
-        "w": 251,
-        "h": 361
+        "x": 531,
+        "y": 249,
+        "w": 248,
+        "h": 368
       },
       "visible": true,
       "opacity": 1

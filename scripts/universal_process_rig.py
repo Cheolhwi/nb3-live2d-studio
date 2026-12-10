@@ -146,31 +146,44 @@ def trim_torso_leakage(
     target_pivot_px: tuple[float, float],
 ) -> np.ndarray:
     """
-    Remove accidentally retained jacket front panels / chest lapels / torso walls
-    that sit INSIDE the torso silhouette below the armpit or deep toward the chest midline,
-    while preserving a generous rounded shoulder cap tuck behind the torso seam.
+    Smoothly remove accidental torso/jacket front-panel leakage (e.g., hanging coat hems or chest lapels)
+    WITHOUT ever cutting a hard 90-degree notch into the armpit!
+    Because arm_R_raised / arm_L_raised render BEHIND body_inner & jacket_torso, preserving a generous
+    feathered overhang (~22px inside the torso silhouette around the shoulder/armpit) guarantees zero
+    white armpit gaps during arm lift, bob, and wave motions.
     """
     if torso_mask is None or not np.any(torso_mask):
         return arm_rgba
     H, W = arm_rgba.shape[:2]
     tx, ty = target_pivot_px
     yy, xx = np.mgrid[0:H, 0:W]
-    torso_pad = dilate_bool(torso_mask, 4)
 
+    # Erode torso inward by 22px so the entire outer armhole/shoulder/armpit overhang stays 100% intact!
+    deep_torso = erode_bool(torso_mask, 22)
+    # Only strip hanging front jacket panels well below the armpit (ty + 155px) or deep past the chest midline
     if not is_left:
-        # Viewer's left (arm_R_raised): torso is to the RIGHT
-        below_armpit_panel = torso_pad & (yy > ty + 105.0) & (xx > tx - 45.0)
-        deep_chest_panel = torso_pad & (xx > tx + 34.0)
+        # Viewer's left (arm_R_raised): torso center is to the RIGHT
+        hanging_hem = torso_mask & (yy > ty + 155.0) & (xx > tx - 20.0)
+        deep_chest = deep_torso & (xx > tx + 42.0)
     else:
-        # Viewer's right (arm_L_raised): torso is to the LEFT
-        below_armpit_panel = torso_pad & (yy > ty + 105.0) & (xx < tx + 45.0)
-        deep_chest_panel = torso_pad & (xx < tx - 34.0)
+        # Viewer's right (arm_L_raised): torso center is to the LEFT
+        hanging_hem = torso_mask & (yy > ty + 155.0) & (xx < tx + 20.0)
+        deep_chest = deep_torso & (xx < tx - 42.0)
 
-    remove = below_armpit_panel | deep_chest_panel
+    remove = hanging_hem | deep_chest
     if not np.any(remove):
         return arm_rgba
+
+    # Smooth 7px alpha feather along the trim boundary so no hard straight edge can ever appear
+    keep_mask = (~remove).astype(np.float32) * 255.0
+    keep_soft = np.array(
+        Image.fromarray(keep_mask.astype(np.uint8), "L").filter(ImageFilter.GaussianBlur(radius=3.5)),
+        dtype=np.float32,
+    ) / 255.0
     out = arm_rgba.copy()
-    out[remove] = 0
+    out[:, :, 3] = np.clip(np.round(out[:, :, 3].astype(np.float32) * keep_soft), 0, 255).astype(np.uint8)
+    out[out[:, :, 3] < 4, :3] = 0
+    out[out[:, :, 3] < 4, 3] = 0
     return out
 
 

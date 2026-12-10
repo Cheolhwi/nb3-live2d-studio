@@ -790,23 +790,31 @@ export class Live2DWebGLRenderer {
         [x, y] = rotate2D(x, y, rootX, rootY, p.ParamCameraSway * 0.065);
         [x, y] = evalBodyPoint(x, y, 1.16, true);
       } else if (id === 'back_hair') {
-        // Crown-locked, gravity-hanging back_hair deformer (supports short bob through knee-length hair)
+        // Crown-synced, gravity-hanging back_hair deformer (supports short bob through 995px knee-length hair):
+        // - Top skull dome (crownW=1, v<0.28) tracks hair_bangs/face_base depth AND tucks slightly inside
+        //   the front silhouette on turns so back_hair NEVER peeks out as a detached floating skull behind ears!
+        // - Lower drape (hangW=1, v>0.30) transitions smoothly to rear-depth parallax + gravity vertical hang.
         const [wdx, wdy] = evalCubicWarpDelta(u, v, this.warpDx, this.warpDy);
         x += wdx;
         y += wdy;
 
-        const hangW = smoothstep(0.14, 0.68, v);
-        // Crown tracks skull tightly (zero gap on AngleY > 0 or AngleX turns); lower drape provides depth parallax
-        const parallaxX = -0.10 - 0.20 * hangW;
-        const parallaxY = 0.22 - 0.38 * hangW;
+        const crownW = 1 - smoothstep(0.06, 0.42, v);
+        const hangW = smoothstep(0.24, 0.72, v);
+
+        // Smooth depth transition: +0.58 at top crown (locked behind hair_bangs) -> -0.24 on lower rear drape
+        const parallaxX = 0.58 * crownW - 0.24 * (1 - crownW);
+        const parallaxY = 0.54 * crownW - 0.16 * (1 - crownW);
         // Progressive gravity counter-rotation so long hair hangs vertically instead of swinging like a rigid plank
-        const rollKeep = 1 - hangW * (0.68 + backHairLenRatio * 0.24);
+        const rollKeep = 1 - hangW * (0.65 + backHairLenRatio * 0.25);
         const effRoll = totalHeadRoll * rollKeep;
 
         let rx = x - headBase0X + ax * 14.5 * parallaxX;
         let ry = y - headBase0Y - ay * 10.5 * parallaxY;
-        const shrinkX = 1 - Math.abs(ax) * (0.04 * (1 - hangW * 0.5));
+        // Tuck top crown subtly inside hair_bangs silhouette during extreme AngleX/AngleY turns
+        const shrinkX = 1 - Math.abs(ax) * (0.04 + 0.06 * crownW);
+        const shrinkY = 1 - Math.abs(ay) * (0.04 * crownW);
         rx *= shrinkX;
+        ry *= shrinkY;
         // Subtle aerodynamic outward flare on lower drape during upward jump/shock float
         if (bodyOffsetY > 0.001 && hangW > 0.001) {
           rx += (bx0 - headBase0X) * bodyOffsetY * 0.028 * hangW * (0.35 + backHairLenRatio * 0.65);

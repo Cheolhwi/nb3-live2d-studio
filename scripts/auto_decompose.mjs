@@ -29,7 +29,7 @@ const MASTER_FROM_ANY_POSE_PROMPT =
   'BACKGROUND: 100% solid uniform pure neon magenta (#FF00FF) flat background ONLY — NO gradients, NO shadows, NO sparkles, NO hearts, NO text, NO watermarks.';
 
 export const ARMS_RAISED_PROMPT =
-  'LIVE2D POSE-SWAP PART ISOLATION (PIXEL-LOCKED SHOULDERS): Keep the EXACT same 3:4 canvas framing, scale, character outfit, jacket/sleeve/cuff design, hand skin tone, anime cel-shading, and EXACT left & right shoulder socket pixel coordinates as the input reference image! Output ONLY BOTH raised waving/cheering arms (left arm and right arm) on a 100% solid uniform pure neon magenta (#FF00FF) flat background. POSE OF BOTH ARMS: Both upper arms lift outward slightly at ~45 degrees from the EXACT original shoulder sockets, elbows bend cleanly upward ~90 degrees so both forearms point vertically UPWARD beside the character\'s cheeks/ears (staying comfortably INSIDE the 3:4 canvas margins with generous padding from the left and right edges!), and BOTH open waving hands have PALMS FACING FORWARD toward the viewer with cute relaxed open fingers and anatomically correct thumbs pointing inward toward the face. Sleeve fabrics, cuffs, pockets, and any sleeve straps drape naturally DOWNWARD with gravity. Extend smooth rounded shoulder caps slightly inward at the exact original shoulder socket positions so they tuck cleanly behind the torso/jacket. COMPLETELY ERASE head, hair, face, neck, torso, jacket front panels, inner shirt, pants/skirt, legs, crossbody bags/straps, and tail — ONLY the two isolated raised arms & hands floating on 100% solid #FF00FF magenta!';
+  'LIVE2D POSE-SWAP PART ISOLATION (PIXEL-LOCKED SHOULDERS, ZERO TORSO PANELS): Keep the EXACT same 3:4 canvas framing, scale, character outfit, sleeve/cuff design, hand skin tone, anime cel-shading, and EXACT left & right shoulder socket pixel coordinates as the input reference image! Output ONLY BOTH isolated raised waving/cheering arms (sleeves, elbows, forearms, and hands ONLY) on a 100% solid uniform pure neon magenta (#FF00FF) flat background. POSE OF BOTH ARMS: Both upper arms lift outward slightly at ~40-45 degrees from the EXACT original shoulder sockets, elbows bend cleanly upward ~90 degrees so both forearms point vertically UPWARD beside the character\'s cheeks/ears (staying comfortably INSIDE the 3:4 canvas margins), and BOTH open waving hands have PALMS FACING FORWARD toward the viewer with relaxed open fingers and anatomically correct thumbs pointing inward toward the face. Sleeve fabrics, cuffs, pockets, and any hanging sleeve straps drape naturally DOWNWARD with gravity. End each upper sleeve with a smooth, closed, ROUNDED SHOULDER CAP extending ~30px inward at the shoulder socket ONLY so it tucks cleanly behind the torso/jacket during motion. CRITICAL: STRICTLY DO NOT draw any jacket front panels, lapels, collars, hoods, zippers, torso buttons, drawstrings, or chest/waist fabric — ONLY the two isolated raised sleeves and hands floating on 100% solid #FF00FF magenta!';
 
 export const UNIVERSAL_LAYERS = [
   {
@@ -44,7 +44,7 @@ export const UNIVERSAL_LAYERS = [
     label: '内搭躯干与下装',
     maxAreaRatio: 0.70,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s inner body layer on a 100% solid uniform pure neon magenta (#FF00FF) background: neck (extend the skin neck smoothly upward ~50px above the chin so the neck top is cleanly rounded with no head), choker/collar if any, inner shirt/top/torso, and lower body/pants/skirt/legs — cleanly inpainting areas previously covered by outer jacket, hair, straps, or bags. COMPLETELY ERASE head, face, hair, headgear, outer jacket/coat, both sleeves/arms/hands, hanging bags/straps/props, and tail.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED + FULL INPAINTING): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s inner body layer on a 100% solid uniform pure neon magenta (#FF00FF) background: neck (extend the skin neck smoothly upward ~55px above the chin so tilting head up/down never reveals a gap), choker/collar if any, complete inner shirt/top/torso with CLEANLY CLOSED ARMPIT AND SIDE-RIB CONTOURS where arms were removed, and complete lower body/pants/skirt/legs — smoothly inpainting ALL areas previously covered by outer jacket, sleeves, hair, crossbody straps, or bags. COMPLETELY ERASE head, face, hair, headgear, outer jacket/coat, both sleeves/arms/hands, hanging bags/straps/props, and tail.',
   },
   {
     id: 'outerwear',
@@ -52,14 +52,14 @@ export const UNIVERSAL_LAYERS = [
     optional: true,
     maxAreaRatio: 0.55,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s outer jacket, hoodie, coat, cardigan, or vest torso panels (excluding sleeves) on a 100% solid uniform pure neon magenta (#FF00FF) background. If the character does NOT wear an outer layer over their inner top, output a 100% solid pure #FF00FF magenta image. COMPLETELY ERASE sleeves/arms/hands, inner top, torso skin, pants/skirt, head, hair, bags, straps, and tail.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED + FULL ARMPIT INPAINTING): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s outer jacket, hoodie, coat, cardigan, or vest torso panels (strictly excluding sleeves/arms) on a 100% solid uniform pure neon magenta (#FF00FF) background. Cleanly close and inpaint the outer shoulder seams, armholes, and armpit edges of the jacket torso so raising or lowering separate arm layers behind it NEVER exposes a gap. If the character does NOT wear an outer layer over their inner top, output a 100% solid pure #FF00FF magenta image. COMPLETELY ERASE sleeves/arms/hands, inner top, torso skin, pants/skirt, head, hair, bags, straps, and tail.',
   },
   {
     id: 'arms_sleeves',
     label: '独立双臂与袖子',
     maxAreaRatio: 0.55,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY BOTH arms, sleeves, and hands from upper shoulder seams down to fingertips on a 100% solid uniform pure neon magenta (#FF00FF) background. Inpaint smooth rounded shoulder caps at the top of each shoulder/sleeve so they tuck cleanly behind the torso. COMPLETELY ERASE torso, jacket front panels, inner shirt, pants/skirt, head, hair, bags, straps, and tail.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED + ROUNDED SHOULDER CAPS): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY BOTH arms, sleeves, and hands from upper shoulder seams down to fingertips on a 100% solid uniform pure neon magenta (#FF00FF) background. Extend smooth, closed, rounded shoulder caps ~30px inward past the shoulder seam so they tuck cleanly behind the torso/jacket with ZERO gaps when rotating. Strictly DO NOT include any jacket lapels, collars, hoods, front torso panels, or chest buttons! COMPLETELY ERASE torso, jacket front panels, inner shirt, pants/skirt, head, hair, bags, straps, and tail.',
   },
   {
     id: 'arms_raised',
@@ -73,7 +73,7 @@ export const UNIVERSAL_LAYERS = [
     label: '后发轮廓',
     maxAreaRatio: 0.50,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s back hair behind the head, ears, neck, and shoulders (cleanly inpainted continuously behind the neck and back of head) on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE front forehead bangs, cheek-framing side hair locks, top headgear/animal ears, face, neck, body, clothes, and tail.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED + CONTINUOUS BACK FILL): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s back hair behind the head, ears, neck, and shoulders — smoothly and continuously inpainting solid hair behind the neck and back of head with ZERO empty holes — on a 100% solid uniform pure neon magenta (#FF00FF) background. Keep the top silhouette slightly tucked INSIDE the original head crown outline so it never pokes above the front crown during head turns. COMPLETELY ERASE front forehead bangs, cheek-framing side hair locks, top headgear/animal ears, face, neck, body, clothes, and tail.',
   },
   {
     id: 'hair_bangs',
@@ -87,7 +87,7 @@ export const UNIVERSAL_LAYERS = [
     label: '左右侧发',
     maxAreaRatio: 0.40,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s left and right cheek-framing side hair locks/curls/pigtails on a 100% solid uniform pure neon magenta (#FF00FF) background, leaving the center forehead and face completely empty #FF00FF. COMPLETELY ERASE center front bangs, top crown dome, back hair behind the neck, animal ears/hats/headgear, face, eyes, earrings, neck, and body.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED + ROOT OVERHANG): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s left and right cheek-framing side hair locks/curls/pigtails on a 100% solid uniform pure neon magenta (#FF00FF) background, leaving the center forehead and face completely empty #FF00FF. Smoothly extend the top hair roots ~20px upward under the crown so swaying side locks never expose temple gaps. COMPLETELY ERASE center front bangs, top crown dome, back hair behind the neck, animal ears/hats/headgear, face, eyes, earrings, neck, and body.',
   },
   {
     id: 'headgear',
