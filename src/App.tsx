@@ -4,6 +4,7 @@ import {
   EXPRESSION_PRESETS,
   PARAM_DEFINITIONS,
   VOWEL_PRESETS,
+  type DeformerTree,
   type Live2DPartMeta,
   type MotionClip,
   type MotionPlaybackState,
@@ -13,17 +14,22 @@ import {
   type PhysicsConfig,
   type RenderOptions,
   type RigManifest,
+  type RotationKeyform,
   type StudioMode,
 } from './types/live2d';
 import { Live2DPhysicsEngine } from './engine/physics';
 import { BUILTIN_MOTIONS, DEFAULT_COMBO_IDS, Live2DMotionPlayer } from './engine/motionPlayer';
 import { parseMotion3Json } from './engine/motion3Parser';
+import { compileAutoDeformerTree } from './engine/autoRigCompiler';
 import { Live2DWebGLRenderer } from './engine/webglRenderer';
 import { PartsStripView } from './components/PartsStripView';
 import { AutoDecomposeView } from './components/AutoDecomposeView';
 import { MotionPanel } from './components/MotionPanel';
+import { DeformerPanel } from './components/DeformerPanel';
+import { Live2DStage, type Live2DStageHandle } from './components/Live2DStage';
 import { SwissSlider } from './components/SwissSlider';
 import { samplePaletteFromImage } from './utils/palette';
+import { cloneDeformerTree, isPhysicsOrAutoParam } from './utils/keyformHelpers';
 
 interface ModelEntry {
   id: string;
@@ -52,9 +58,13 @@ type AppView = 'stage' | 'parts' | 'decompose';
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<Live2DStageHandle | null>(null);
   const rendererRef = useRef<Live2DWebGLRenderer | null>(null);
   const physicsRef = useRef<Live2DPhysicsEngine>(new Live2DPhysicsEngine());
   const motionPlayerRef = useRef<Live2DMotionPlayer>(new Live2DMotionPlayer());
+  const deformerTreeRef = useRef<DeformerTree | null>(null);
+  const initialDeformerTreeRef = useRef<DeformerTree | null>(null);
+  const pinnedManualParamsRef = useRef<Partial<ParamValues>>({});
 
   const [motionState, setMotionState] = useState<MotionPlaybackState>(() =>
     motionPlayerRef.current.getState()
@@ -72,8 +82,17 @@ export default function App() {
   const [view, setView] = useState<AppView>('stage');
   const [leftPanelOpen, setLeftPanelOpen] = useState<boolean>(true);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
-  const [inspectorTab, setInspectorTab] = useState<'params' | 'layers' | 'physics'>('params');
+  const [inspectorTab, setInspectorTab] = useState<'params' | 'layers' | 'physics' | 'deformers'>('params');
   const [activeParamGroup, setActiveParamGroup] = useState<ParamGroupId>('head');
+
+  // Deformer Tree inspector & live Keyform editing state
+  const [deformerTree, setDeformerTree] = useState<DeformerTree | null>(null);
+  const [deformerTreeVersion, setDeformerTreeVersion] = useState(0);
+  const [selectedDeformerId, setSelectedDeformerId] = useState<string | null>(null);
+  const [selectedBindingIndex, setSelectedBindingIndex] = useState(0);
+  const [selectedKeyformIndex, setSelectedKeyformIndex] = useState(0);
+  const [showDeformerOverlay, setShowDeformerOverlay] = useState(false);
+  const hasAutoOpenedOverlayRef = useRef(false);
 
   // Layer search & Solo inspection
   const [layerQuery, setLayerQuery] = useState('');
@@ -138,13 +157,6 @@ export default function App() {
   modeRef.current = mode;
 
   const pointerNormRef = useRef({ x: 0, y: 0 });
-  const dragRef = useRef<{ active: boolean; startX: number; startY: number; panX: number; panY: number }>({
-    active: false,
-    startX: 0,
-    startY: 0,
-    panX: 0,
-    panY: 0,
-  });
 
   // Discover local API server + all available models (built-in samples + user-uploaded models)
   useEffect(() => {
@@ -221,6 +233,23 @@ export default function App() {
         setManifest(data);
         setSplashScale(0.75);
 
+        const resolvedTree = data.deformerTree ?? compileAutoDeformerTree(data);
+        const pristineTree = cloneDeformerTree(resolvedTree);
+        const workingTree = cloneDeformerTree(resolvedTree);
+        initialDeformerTreeRef.current = pristineTree;
+        deformerTreeRef.current = workingTree;
+        pinnedManualParamsRef.current = {};
+        setDeformerTree(workingTree);
+        setDeformerTreeVersion((v) => v + 1);
+        const defaultDef =
+          workingTree.deformers.find((d) => d.id === 'D_back_hair_9axis') ??
+          workingTree.deformers.find((d) => d.type === 'warp') ??
+          workingTree.deformers[0] ??
+          null;
+        setSelectedDeformerId(defaultDef ? defaultDef.id : null);
+        setSelectedBindingIndex(0);
+        setSelectedKeyformIndex(0);
+
         const masterUrl = activeRigUrl.replace(/rig\.json$/, 'master_front.png');
         samplePaletteFromImage(masterUrl, 5).then((swatches) => {
           if (!cancelled && swatches.length > 0) setPalette(swatches);
@@ -236,7 +265,7 @@ export default function App() {
           if (!rendererRef.current) {
             rendererRef.current = new Live2DWebGLRenderer(canvasRef.current);
           }
-          await rendererRef.current.loadManifest(data);
+          await rendererRef.current.loadManifest({ ...data, deformerTree: workingTree });
         }
 
         if (!cancelled) {
@@ -387,6 +416,14 @@ export default function App() {
         !motionResult.drivesBreath,
         allowMicroIdlePose
       );
+      if (modeRef.current === 'manual') {
+        const pinned = pinnedManualParamsRef.current;
+        for (const k in pinned) {
+          const key = k as ParamId;
+          const v = pinned[key];
+          if (typeof v === 'number') solved[key] = v;
+        }
+      }
       liveParamsRef.current = solved;
 
       const nextMotionState = motionResult.state;
@@ -404,7 +441,8 @@ export default function App() {
         setMotionState(nextMotionState);
       }
 
-      rendererRef.current?.render(solved, renderOptionsRef.current);
+      rendererRef.current?.render(solved, renderOptionsRef.current, t);
+      stageRef.current?.syncOverlay();
       rafId = requestAnimationFrame(tick);
     };
 
@@ -415,6 +453,7 @@ export default function App() {
   const applyExpression = useCallback((id: string) => {
     const preset = EXPRESSION_PRESETS.find((e) => e.id === id);
     if (!preset) return;
+    pinnedManualParamsRef.current = {};
     setActiveExpr(id);
     setActiveVowel('REST');
     targetExprRef.current = preset.params;
@@ -422,12 +461,14 @@ export default function App() {
   }, []);
 
   const applyVowel = useCallback((id: string, vowelParams: Partial<ParamValues>) => {
+    pinnedManualParamsRef.current = {};
     setActiveVowel(id);
     targetExprRef.current = vowelParams;
     setParams((prev) => ({ ...prev, ...vowelParams }));
   }, []);
 
   const updateSingleParam = useCallback((id: ParamId, value: number) => {
+    delete pinnedManualParamsRef.current[id];
     targetExprRef.current = null;
     paramsRef.current = { ...paramsRef.current, [id]: value };
     setParams((prev) => ({ ...prev, [id]: value }));
@@ -438,6 +479,7 @@ export default function App() {
     for (const d of PARAM_DEFINITIONS) {
       if (d.group === group && !d.readOnlyPhysics) {
         patch[d.id] = d.defaultValue;
+        delete pinnedManualParamsRef.current[d.id];
       }
     }
     targetExprRef.current = null;
@@ -446,16 +488,19 @@ export default function App() {
   }, []);
 
   const handlePlayMotion = useCallback((clipId: string) => {
+    pinnedManualParamsRef.current = {};
     motionPlayerRef.current.play(clipId, { loop: motionPlayerRef.current.getState().loop });
     setMotionState(motionPlayerRef.current.getState());
   }, []);
 
   const handlePlayQueue = useCallback((ids: string[]) => {
+    pinnedManualParamsRef.current = {};
     motionPlayerRef.current.playQueue(ids, { loop: motionPlayerRef.current.getState().loop });
     setMotionState(motionPlayerRef.current.getState());
   }, []);
 
   const handlePlayDefaultCombo = useCallback(() => {
+    pinnedManualParamsRef.current = {};
     setDraftQueue(DEFAULT_COMBO_IDS);
     motionPlayerRef.current.playQueue(DEFAULT_COMBO_IDS, { loop: motionPlayerRef.current.getState().loop });
     setMotionState(motionPlayerRef.current.getState());
@@ -510,6 +555,7 @@ export default function App() {
   const handleReset = useCallback(() => {
     const def = createDefaultParams();
     paramsRef.current = def;
+    pinnedManualParamsRef.current = {};
     targetExprRef.current = null;
     setParams(def);
     setActiveExpr('default');
@@ -524,6 +570,193 @@ export default function App() {
       for (const p of manifest.parts) next[p.id] = { visible: true, opacity: 1 };
       setPartStates(next);
     }
+  }, [manifest]);
+
+  const handleSelectDeformer = useCallback((id: string) => {
+    setSelectedDeformerId(id);
+    setSelectedBindingIndex(0);
+    setSelectedKeyformIndex(0);
+  }, []);
+
+  const handleSelectBinding = useCallback((index: number) => {
+    setSelectedBindingIndex(index);
+    setSelectedKeyformIndex(0);
+  }, []);
+
+  const handleSnapKeyform = useCallback(
+    (bindingIndex: number, keyformIndex: number, paramPatch: Partial<ParamValues>) => {
+      setSelectedBindingIndex(bindingIndex);
+      setSelectedKeyformIndex(keyformIndex);
+      motionPlayerRef.current.stop();
+      setMotionState(motionPlayerRef.current.getState());
+      targetExprRef.current = null;
+      modeRef.current = 'manual';
+      setMode('manual');
+
+      const nextPinned: Partial<ParamValues> = {};
+      for (const [k, v] of Object.entries(paramPatch)) {
+        const pid = k as ParamId;
+        if (typeof v === 'number' && isPhysicsOrAutoParam(pid)) {
+          nextPinned[pid] = v;
+        }
+      }
+      pinnedManualParamsRef.current = nextPinned;
+
+      const mergedParams: ParamValues = { ...paramsRef.current, ...paramPatch };
+      paramsRef.current = mergedParams;
+      liveParamsRef.current = { ...liveParamsRef.current, ...paramPatch };
+      setParams(mergedParams);
+
+      rendererRef.current?.render(liveParamsRef.current, renderOptionsRef.current);
+      stageRef.current?.syncOverlay();
+    },
+    []
+  );
+
+  const handleUpdateRotationKeyform = useCallback(
+    (
+      deformerId: string,
+      bindingIndex: number,
+      keyformIndex: number,
+      patch: Partial<RotationKeyform>
+    ) => {
+      const tree = deformerTreeRef.current;
+      if (!tree) return;
+      const node = tree.deformers.find((d) => d.id === deformerId);
+      if (!node || node.type !== 'rotation') return;
+      const kf = node.bindings[bindingIndex]?.keyforms[keyformIndex];
+      if (!kf) return;
+      Object.assign(kf, patch);
+      rendererRef.current?.setDeformerTree(tree);
+      rendererRef.current?.render(liveParamsRef.current, renderOptionsRef.current);
+      stageRef.current?.syncOverlay();
+      setDeformerTreeVersion((v) => v + 1);
+    },
+    []
+  );
+
+  const handleDragWarpControlPoint = useCallback(
+    (
+      deformerId: string,
+      bindingIndex: number,
+      keyformIndex: number,
+      cpIndex: number,
+      localDx: number,
+      localDy: number,
+      commit: boolean
+    ) => {
+      const tree = deformerTreeRef.current;
+      if (!tree) return;
+      const node = tree.deformers.find((d) => d.id === deformerId);
+      if (!node || node.type !== 'warp') return;
+      const kf = node.bindings[bindingIndex]?.keyforms[keyformIndex];
+      if (!kf || cpIndex < 0 || cpIndex >= kf.dx.length) return;
+
+      if (localDx !== 0 || localDy !== 0) {
+        kf.dx[cpIndex] = Math.round((kf.dx[cpIndex] + localDx) * 1000) / 1000;
+        kf.dy[cpIndex] = Math.round((kf.dy[cpIndex] + localDy) * 1000) / 1000;
+        rendererRef.current?.setDeformerTree(tree);
+        rendererRef.current?.render(liveParamsRef.current, renderOptionsRef.current);
+        stageRef.current?.syncOverlay();
+      }
+      if (commit) {
+        setDeformerTreeVersion((v) => v + 1);
+      }
+    },
+    []
+  );
+
+  const handleScaleWarpKeyform = useCallback(
+    (deformerId: string, bindingIndex: number, keyformIndex: number, factor: number) => {
+      const tree = deformerTreeRef.current;
+      if (!tree) return;
+      const node = tree.deformers.find((d) => d.id === deformerId);
+      if (!node || node.type !== 'warp') return;
+      const kf = node.bindings[bindingIndex]?.keyforms[keyformIndex];
+      if (!kf) return;
+
+      const b = node.bounds;
+      const cx = b.x + b.w * 0.5;
+      const cy = b.y + b.h * 0.5;
+      let ptr = 0;
+      for (let r = 0; r <= node.rows; r++) {
+        const v = node.rows > 0 ? r / node.rows : 0;
+        const ry = b.y + v * b.h;
+        for (let c = 0; c <= node.cols; c++) {
+          const u = node.cols > 0 ? c / node.cols : 0;
+          const rx = b.x + u * b.w;
+          const curX = rx + (kf.dx[ptr] ?? 0);
+          const curY = ry + (kf.dy[ptr] ?? 0);
+          kf.dx[ptr] = Math.round((cx + (curX - cx) * factor - rx) * 1000) / 1000;
+          kf.dy[ptr] = Math.round((cy + (curY - cy) * factor - ry) * 1000) / 1000;
+          ptr++;
+        }
+      }
+      rendererRef.current?.setDeformerTree(tree);
+      rendererRef.current?.render(liveParamsRef.current, renderOptionsRef.current);
+      stageRef.current?.syncOverlay();
+      setDeformerTreeVersion((v) => v + 1);
+    },
+    []
+  );
+
+  const handleResetCurrentKeyform = useCallback(
+    (deformerId: string, bindingIndex: number, keyformIndex: number) => {
+      const tree = deformerTreeRef.current;
+      const initTree = initialDeformerTreeRef.current;
+      if (!tree || !initTree) return;
+      const node = tree.deformers.find((d) => d.id === deformerId);
+      const initNode = initTree.deformers.find((d) => d.id === deformerId);
+      if (!node || !initNode || node.type !== initNode.type) return;
+
+      if (node.type === 'rotation' && initNode.type === 'rotation') {
+        const src = initNode.bindings[bindingIndex]?.keyforms[keyformIndex];
+        const dst = node.bindings[bindingIndex]?.keyforms[keyformIndex];
+        if (src && dst) Object.assign(dst, { ...src });
+      } else if (node.type === 'warp' && initNode.type === 'warp') {
+        const src = initNode.bindings[bindingIndex]?.keyforms[keyformIndex];
+        const dst = node.bindings[bindingIndex]?.keyforms[keyformIndex];
+        if (src && dst) {
+          dst.dx = [...src.dx];
+          dst.dy = [...src.dy];
+          if (src.opacity !== undefined) dst.opacity = src.opacity;
+          else delete dst.opacity;
+        }
+      }
+      rendererRef.current?.setDeformerTree(tree);
+      rendererRef.current?.render(liveParamsRef.current, renderOptionsRef.current);
+      stageRef.current?.syncOverlay();
+      setDeformerTreeVersion((v) => v + 1);
+    },
+    []
+  );
+
+  const handleResetAllDeformers = useCallback(() => {
+    const initTree = initialDeformerTreeRef.current;
+    if (!initTree) return;
+    const restored = cloneDeformerTree(initTree);
+    deformerTreeRef.current = restored;
+    setDeformerTree(restored);
+    rendererRef.current?.setDeformerTree(restored);
+    rendererRef.current?.render(liveParamsRef.current, renderOptionsRef.current);
+    stageRef.current?.syncOverlay();
+    setDeformerTreeVersion((v) => v + 1);
+  }, []);
+
+  const handleExportRigJson = useCallback(() => {
+    if (!manifest || !deformerTreeRef.current) return;
+    const exported: RigManifest = {
+      ...manifest,
+      deformerTree: deformerTreeRef.current,
+    };
+    const blob = new Blob([JSON.stringify(exported, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeName = (manifest.modelName || 'rig').replace(/[^a-zA-Z0-9_-]+/g, '_');
+    a.href = url;
+    a.download = `${safeName}_rig.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, [manifest]);
 
   const handleSnapshot = useCallback(() => {
@@ -682,6 +915,7 @@ export default function App() {
               <button
                 key={id}
                 onClick={() => {
+                  if (id !== 'manual') pinnedManualParamsRef.current = {};
                   setMode(id);
                   if (view !== 'stage') setView('stage');
                 }}
@@ -870,45 +1104,30 @@ export default function App() {
             view === 'stage' ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
           }`}
         >
-          <canvas
-            ref={canvasRef}
-            className="w-full h-full block cursor-grab active:cursor-grabbing"
-            onMouseMove={(e) => {
-              if (!dragRef.current.active) return;
-              const rect = e.currentTarget.getBoundingClientRect();
-              const dx = ((e.clientX - dragRef.current.startX) / rect.width) * 2;
-              const dy = -((e.clientY - dragRef.current.startY) / rect.height) * 2;
-              setRenderOptions((o) => ({
-                ...o,
-                panX: dragRef.current.panX + dx,
-                panY: dragRef.current.panY + dy,
-              }));
-            }}
-            onMouseDown={(e) => {
-              dragRef.current = {
-                active: true,
-                startX: e.clientX,
-                startY: e.clientY,
-                panX: renderOptions.panX,
-                panY: renderOptions.panY,
-              };
-            }}
-            onMouseUp={() => {
-              dragRef.current.active = false;
-            }}
-            onMouseLeave={() => {
-              dragRef.current.active = false;
-            }}
-            onDoubleClick={() => {
-              setRenderOptions((o) => ({ ...o, zoom: 0.94, panX: 0, panY: 0, explode: 0 }));
-            }}
-            onWheel={(e) => {
-              const delta = -e.deltaY * 0.0011;
+          <Live2DStage
+            ref={stageRef}
+            canvasRef={canvasRef}
+            rendererRef={rendererRef}
+            deformerTreeRef={deformerTreeRef}
+            liveParamsRef={liveParamsRef}
+            renderOptions={renderOptions}
+            isDarkCanvas={isDarkCanvas}
+            selectedDeformerId={selectedDeformerId}
+            selectedBindingIndex={selectedBindingIndex}
+            showDeformerOverlay={showDeformerOverlay}
+            treeVersion={deformerTreeVersion}
+            onPanChange={(panX, panY) => setRenderOptions((o) => ({ ...o, panX, panY }))}
+            onZoomDelta={(delta) =>
               setRenderOptions((o) => ({
                 ...o,
                 zoom: Math.max(0.45, Math.min(2.6, o.zoom + delta)),
-              }));
-            }}
+              }))
+            }
+            onResetView={() =>
+              setRenderOptions((o) => ({ ...o, zoom: 0.94, panX: 0, panY: 0, explode: 0 }))
+            }
+            onSnapKeyform={handleSnapKeyform}
+            onDragWarpControlPoint={handleDragWarpControlPoint}
           />
 
           {/* Top-Left Minimal Sliding Title + Left Panel Re-open Button */}
@@ -1068,23 +1287,30 @@ export default function App() {
         )}
       </main>
 
-      {/* RIGHT INSPECTOR PANEL (Params / Layers / Physics — mirrors Left Expression Panel) */}
+      {/* RIGHT INSPECTOR PANEL (Params / Layers / Physics / Deformers — mirrors Left Expression Panel) */}
       {view === 'stage' && inspectorOpen && (
         <aside className="hidden md:flex flex-col w-[292px] shrink-0 h-full border-l border-[var(--line)] bg-paper z-20">
-          {/* 3 Clear Tabs */}
-          <div className="grid grid-cols-3 border-b border-[var(--line)] shrink-0">
+          {/* 4 Clear Tabs */}
+          <div className="grid grid-cols-4 border-b border-[var(--line)] shrink-0">
             {(
               [
                 { id: 'params', label: '参数' },
                 { id: 'layers', label: '图层' },
                 { id: 'physics', label: '物理' },
+                { id: 'deformers', label: '变形器' },
               ] as const
             ).map(({ id, label }) => {
               const active = inspectorTab === id;
               return (
                 <button
                   key={id}
-                  onClick={() => setInspectorTab(id)}
+                  onClick={() => {
+                    setInspectorTab(id);
+                    if (id === 'deformers' && !hasAutoOpenedOverlayRef.current) {
+                      hasAutoOpenedOverlayRef.current = true;
+                      setShowDeformerOverlay(true);
+                    }
+                  }}
                   className={`h-10 text-[12px] cursor-pointer relative transition-colors ${
                     active
                       ? 'text-[var(--ink)] font-bold'
@@ -1330,6 +1556,29 @@ export default function App() {
                 ))}
               </div>
             </div>
+          )}
+
+          {/* TAB 4: DEFORMERS (Hierarchy Browser + Live Keyform Editor) */}
+          {inspectorTab === 'deformers' && (
+            <DeformerPanel
+              tree={deformerTree}
+              parts={manifest?.parts ?? []}
+              params={params}
+              selectedDeformerId={selectedDeformerId}
+              selectedBindingIndex={selectedBindingIndex}
+              selectedKeyformIndex={selectedKeyformIndex}
+              showOverlay={showDeformerOverlay}
+              treeVersion={deformerTreeVersion}
+              onSelectDeformer={handleSelectDeformer}
+              onSelectBinding={handleSelectBinding}
+              onSelectKeyform={handleSnapKeyform}
+              onToggleOverlay={() => setShowDeformerOverlay((v) => !v)}
+              onUpdateRotationKeyform={handleUpdateRotationKeyform}
+              onScaleWarpKeyform={handleScaleWarpKeyform}
+              onResetCurrentKeyform={handleResetCurrentKeyform}
+              onResetAllDeformers={handleResetAllDeformers}
+              onExportRigJson={handleExportRigJson}
+            />
           )}
         </aside>
       )}

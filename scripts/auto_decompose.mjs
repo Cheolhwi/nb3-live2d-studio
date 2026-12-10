@@ -15,6 +15,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
 import { callNb3 } from './nb3_client.mjs';
+import { bakeDeformerTreeToRigJson } from './compile_deformer_tree.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 
@@ -404,6 +405,17 @@ export async function runAutoDecompose({
       });
       manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
     }
+
+    // Stage 4: Compile & bake universal Live2D Deformer Tree & N-dim Keyforms into rig.json
+    emit({ stage: 'rig', layerId: 'deformer_tree', status: 'running', message: 'Stage 4: 正在自动编译通用 Deformer Tree 与多维 Keyform 绑定树...' });
+    const bakeResult = bakeDeformerTreeToRigJson(manifestPath);
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+    emit({
+      stage: 'rig',
+      layerId: 'deformer_tree',
+      status: 'done',
+      message: `Deformer Tree 烘焙完成：${bakeResult.stats.totalDeformers} 个变形器，${bakeResult.stats.totalKeyforms} 个 Keyform（${bakeResult.sizeKb} KB）。`,
+    });
 
     completed = totalSteps;
     emit({
