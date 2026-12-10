@@ -20,6 +20,7 @@ import {
 } from '../utils/keyformHelpers';
 import type { DeformerSelection, MeshBrushConfig } from './Live2DStage';
 import { SwissSlider } from './SwissSlider';
+import { SwissSelect } from './SwissSelect';
 
 export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
@@ -756,18 +757,19 @@ export function DeformerPanel({
               className="w-full h-7 px-2 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[11px]"
               autoFocus
             />
-            <select
+            <SwissSelect
               value={createParamId}
-              onChange={(e) => setCreateParamId(e.target.value as ParamId | '')}
-              className="w-full h-7 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[11px] text-[var(--ink)]"
-            >
-              <option value="">初始绑定：无（静态形态）</option>
-              {PARAM_DEFINITIONS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  绑定：{p.labelZh} ({p.id})
-                </option>
-              ))}
-            </select>
+              onChange={(val) => setCreateParamId(val as ParamId | '')}
+              ariaLabel="选择初始参数绑定"
+              className="w-full h-7 px-2 text-[11px]"
+              options={[
+                { value: '', label: '初始绑定：无（静态形态）' },
+                ...PARAM_DEFINITIONS.map((p) => ({
+                  value: p.id,
+                  label: `绑定：${p.labelZh} (${p.id})`,
+                })),
+              ]}
+            />
             <div className="grid grid-cols-2 gap-1">
               <button
                 type="button"
@@ -1008,18 +1010,21 @@ export function DeformerPanel({
                 {/* Parent Deformer Dropdown (accessible companion to DnD) */}
                 <div className="flex items-center justify-between gap-2">
                   <span className="shrink-0">父节点</span>
-                  <select
-                    value={selectedNode.parentId ?? ''}
-                    onChange={(e) => onReparentDeformer(selectedNode.id, e.target.value || null)}
-                    className="flex-1 max-w-[170px] h-6 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[10px] text-[var(--ink)]"
-                  >
-                    <option value="">无（根节点）</option>
-                    {validDeformerParents.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.type === 'rotation' ? '↻' : '⊞'} {d.nameZh || d.name}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex-1 max-w-[170px]">
+                    <SwissSelect
+                      value={selectedNode.parentId ?? ''}
+                      onChange={(val) => onReparentDeformer(selectedNode.id, val || null)}
+                      ariaLabel="选择父节点"
+                      className="w-full h-6 px-1.5 text-[10px]"
+                      options={[
+                        { value: '', label: '无（根节点）' },
+                        ...validDeformerParents.map((d) => ({
+                          value: d.id,
+                          label: `${d.type === 'rotation' ? '↻' : '⊞'} ${d.nameZh || d.name}`,
+                        })),
+                      ]}
+                    />
+                  </div>
                 </div>
 
                 {selectedNode.type === 'warp' && (
@@ -1101,29 +1106,29 @@ export function DeformerPanel({
               {showAddBindingPicker && (
                 <div className="border border-[var(--ink)] bg-[var(--soft)] p-2 space-y-1.5">
                   <div className="text-[10px] font-medium text-[var(--ink)]">添加参数绑定轴</div>
-                  <select
+                  <SwissSelect
                     value={addBindingParam1}
-                    onChange={(e) => setAddBindingParam1(e.target.value as ParamId)}
-                    className="w-full h-7 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[11px] text-[var(--ink)]"
-                  >
-                    {PARAM_DEFINITIONS.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        主轴：{p.labelZh} ({p.id})
-                      </option>
-                    ))}
-                  </select>
-                  <select
+                    onChange={(val) => setAddBindingParam1(val as ParamId)}
+                    ariaLabel="选择主轴参数"
+                    className="w-full h-7 px-2 text-[11px]"
+                    options={PARAM_DEFINITIONS.map((p) => ({
+                      value: p.id,
+                      label: `主轴：${p.labelZh} (${p.id})`,
+                    }))}
+                  />
+                  <SwissSelect
                     value={addBindingParam2}
-                    onChange={(e) => setAddBindingParam2(e.target.value as ParamId | '')}
-                    className="w-full h-7 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[11px] text-[var(--ink)]"
-                  >
-                    <option value="">第二轴：无（1D 单轴）</option>
-                    {PARAM_DEFINITIONS.filter((p) => p.id !== addBindingParam1).map((p) => (
-                      <option key={p.id} value={p.id}>
-                        2D 联动：{p.labelZh} ({p.id})
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setAddBindingParam2(val as ParamId | '')}
+                    ariaLabel="选择第二轴参数"
+                    className="w-full h-7 px-2 text-[11px]"
+                    options={[
+                      { value: '', label: '第二轴：无（1D 单轴）' },
+                      ...PARAM_DEFINITIONS.filter((p) => p.id !== addBindingParam1).map((p) => ({
+                        value: p.id,
+                        label: `2D 联动：${p.labelZh} (${p.id})`,
+                      })),
+                    ]}
+                  />
                   <div className="grid grid-cols-2 gap-1">
                     <button
                       type="button"
@@ -1424,20 +1429,23 @@ export function DeformerPanel({
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="shrink-0">父变形器</span>
-                  <select
-                    value={selectedMeshNode.parentDeformerId ?? ''}
-                    onChange={(e) =>
-                      onReparentArtMesh(selectedMeshNode.partId, e.target.value || null)
-                    }
-                    className="flex-1 max-w-[165px] h-6 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[10px] text-[var(--ink)]"
-                  >
-                    <option value="">无（根级）</option>
-                    {tree.deformers.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.type === 'rotation' ? '↻' : '⊞'} {d.nameZh || d.name}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex-1 max-w-[165px]">
+                    <SwissSelect
+                      value={selectedMeshNode.parentDeformerId ?? ''}
+                      onChange={(val) =>
+                        onReparentArtMesh(selectedMeshNode.partId, val || null)
+                      }
+                      ariaLabel="选择父变形器"
+                      className="w-full h-6 px-1.5 text-[10px]"
+                      options={[
+                        { value: '', label: '无（根级）' },
+                        ...tree.deformers.map((d) => ({
+                          value: d.id,
+                          label: `${d.type === 'rotation' ? '↻' : '⊞'} ${d.nameZh || d.name}`,
+                        })),
+                      ]}
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -1544,17 +1552,16 @@ export function DeformerPanel({
 
                 {showMeshBindingPicker && (
                   <div className="border border-[var(--ink)] bg-[var(--soft)] p-2 space-y-1.5">
-                    <select
+                    <SwissSelect
                       value={meshBindingParam}
-                      onChange={(e) => setMeshBindingParam(e.target.value as ParamId)}
-                      className="w-full h-7 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[11px] text-[var(--ink)]"
-                    >
-                      {PARAM_DEFINITIONS.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.labelZh} ({p.id})
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => setMeshBindingParam(val as ParamId)}
+                      ariaLabel="选择顶点雕刻绑定参数"
+                      className="w-full h-7 px-2 text-[11px]"
+                      options={PARAM_DEFINITIONS.map((p) => ({
+                        value: p.id,
+                        label: `${p.labelZh} (${p.id})`,
+                      }))}
+                    />
                     <div className="grid grid-cols-2 gap-1">
                       <button
                         type="button"

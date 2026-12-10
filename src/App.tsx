@@ -27,6 +27,7 @@ import { PartsStripView } from './components/PartsStripView';
 import { AutoDecomposeView } from './components/AutoDecomposeView';
 import { MotionPanel } from './components/MotionPanel';
 import { LayersPanel } from './components/LayersPanel';
+import { ModelSelector } from './components/ModelSelector';
 import { DeformerPanel, type SaveStatus } from './components/DeformerPanel';
 import {
   Live2DStage,
@@ -65,12 +66,13 @@ interface ModelEntry {
   rigUrl: string;
   partCount: number;
   isDemo?: boolean;
+  isBuiltIn?: boolean;
   zipUrl?: string;
 }
 
 const SAMPLE_MODELS: ModelEntry[] = [
-  { id: 'default', name: 'Mint Kemono（示例）', rigUrl: './model/rig.json', partCount: 43, isDemo: true },
-  { id: 'katana_girl', name: '黑白太刀少女（示例）', rigUrl: './models/katana_girl/rig.json', partCount: 40, isDemo: true },
+  { id: 'default', name: 'Mint Kemono（示例）', rigUrl: './model/rig.json', partCount: 49, isDemo: true, isBuiltIn: true },
+  { id: 'katana_girl', name: '黑白太刀少女（示例）', rigUrl: './models/katana_girl/rig.json', partCount: 46, isDemo: true, isBuiltIn: true },
 ];
 
 const PARAM_GROUPS: { id: ParamGroupId; label: string }[] = [
@@ -1513,9 +1515,35 @@ export default function App() {
     [models, activeRigUrl]
   );
 
-  const activeMasterThumb = useMemo(
-    () => activeRigUrl.replace(/rig\.json$/, 'master_front.png'),
-    [activeRigUrl]
+  const handleDeleteModel = useCallback(
+    async (target: ModelEntry) => {
+      const resp = await fetch(`/api/models/${encodeURIComponent(target.id)}`, {
+        method: 'DELETE',
+      });
+      const contentType = resp.headers.get('content-type') || '';
+      const payload = contentType.includes('application/json') ? await resp.json() : null;
+      if (!resp.ok || !payload?.ok) {
+        throw new Error(
+          payload?.error ||
+            (resp.status === 404
+              ? '未检测到新版后端接口，请重启 npm run studio 后重试。'
+              : `HTTP ${resp.status}`)
+        );
+      }
+
+      const nextList: ModelEntry[] = Array.isArray(payload.models) && payload.models.length > 0
+        ? payload.models
+        : models.filter((m) => m.id !== target.id);
+      setModels(nextList);
+
+      if (activeRigUrl === target.rigUrl || currentModelId === target.id) {
+        const fallback = nextList[0] ?? SAMPLE_MODELS[0];
+        setActiveRigUrl(fallback.rigUrl);
+        setCurrentModelId(fallback.id);
+        if (view === 'decompose') setView('stage');
+      }
+    },
+    [activeRigUrl, currentModelId, models, view]
   );
 
   const activeExprObj = useMemo(
@@ -1593,32 +1621,19 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Center: Scalable Model Selector */}
+        {/* Center: Custom Swiss Monochrome Model Selector (with delete for auto-decomposed models) */}
         <div className="flex items-center gap-2 min-w-0">
-          <div className="w-6 h-8 shrink-0 bg-[var(--soft)] border border-[var(--line)] flex items-center justify-center overflow-hidden p-0.5">
-            <img
-              src={activeMasterThumb}
-              alt={activeModel?.name ?? 'model'}
-              className="max-w-full max-h-full object-contain"
-            />
-          </div>
-          <select
-            value={activeRigUrl}
-            onChange={(e) => {
-              const nextUrl = e.target.value;
-              setActiveRigUrl(nextUrl);
-              setCurrentModelId(resolveModelIdFromUrl(nextUrl, models));
+          <ModelSelector
+            models={models}
+            activeRigUrl={activeRigUrl}
+            onSelectModel={(m) => {
+              setActiveRigUrl(m.rigUrl);
+              setCurrentModelId(m.id);
               if (view === 'decompose') setView('stage');
             }}
-            className="w-[160px] lg:w-[210px] h-8 px-2 bg-[var(--soft)] border border-[var(--line)] hover:border-[var(--ink)] focus:border-[var(--ink)] focus:outline-none text-[12px] text-[var(--ink)] cursor-pointer truncate"
-            title={activeModel?.name}
-          >
-            {models.map((m) => (
-              <option key={m.rigUrl} value={m.rigUrl}>
-                {m.name} ({m.partCount})
-              </option>
-            ))}
-          </select>
+            onDeleteModel={handleDeleteModel}
+            onOpenDecompose={() => setView('decompose')}
+          />
           {activeModel?.zipUrl && (
             <a
               href={activeModel.zipUrl}

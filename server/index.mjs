@@ -37,7 +37,7 @@ function sendJson(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
   });
   res.end(JSON.stringify(data));
@@ -125,6 +125,7 @@ function listAvailableModels() {
       rigUrl: './model/rig.json',
       partCount: m.parts?.length ?? 0,
       zipUrl: '/api/models/default/zip',
+      isBuiltIn: true,
     });
   }
   if (fs.existsSync(MODELS_DIR)) {
@@ -140,6 +141,7 @@ function listAvailableModels() {
             rigUrl: isBuiltIn ? `./models/${dirName}/rig.json` : `/api/models/${dirName}/files/rig.json`,
             partCount: m.parts?.length ?? 0,
             zipUrl: `/api/models/${dirName}/zip`,
+            isBuiltIn,
           });
         } catch {
           // ignore malformed dir
@@ -168,7 +170,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type',
     });
     res.end();
@@ -187,6 +189,47 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && url.pathname === '/api/models') {
     return sendJson(res, 200, { models: listAvailableModels() });
+  }
+
+  // Delete a user auto-decomposed model directory (protects built-in demo models)
+  const deleteModelMatch = url.pathname.match(/^\/api\/models\/([^/]+)$/);
+  if (req.method === 'DELETE' && deleteModelMatch) {
+    let id;
+    try {
+      id = decodeURIComponent(deleteModelMatch[1]);
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid model id' });
+    }
+    if (id === 'default' || id === 'katana_girl') {
+      return sendJson(res, 403, { error: '内置示例模型不可删除。' });
+    }
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+      return sendJson(res, 400, { error: 'Invalid model id' });
+    }
+
+    const targetDir = path.resolve(MODELS_DIR, id);
+    if (!targetDir.startsWith(path.resolve(MODELS_DIR) + path.sep)) {
+      return sendJson(res, 400, { error: 'Invalid model path' });
+    }
+    if (!fs.existsSync(targetDir)) {
+      return sendJson(res, 404, { error: 'Model not found' });
+    }
+
+    try {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      const jobCacheDir = path.resolve(JOBS_TMP_DIR, id);
+      if (jobCacheDir.startsWith(path.resolve(JOBS_TMP_DIR) + path.sep) && fs.existsSync(jobCacheDir)) {
+        fs.rmSync(jobCacheDir, { recursive: true, force: true });
+      }
+      jobs.delete(id);
+      return sendJson(res, 200, {
+        ok: true,
+        id,
+        models: listAvailableModels(),
+      });
+    } catch (err) {
+      return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (req.method === 'POST' && url.pathname === '/api/decompose') {
