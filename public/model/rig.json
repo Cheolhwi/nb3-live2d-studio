@@ -69,89 +69,177 @@
       "opacity": 1
     },
     {
-      "id": "arm_R",
-      "name": "Right Puffy Sleeve & Hand",
-      "nameZh": "右臂与蓬蓬袖",
+      "id": "arm_R_upper",
+      "name": "Right Upper Arm & Sleeve",
+      "nameZh": "右上臂与袖根",
       "group": "body",
       "zIndex": 2,
       "pivot": [
         0.3367579908675799,
         0.351027397260274
       ],
-      "meshCols": 12,
-      "meshRows": 16,
-      "src": "./model/parts/arm_R.png",
+      "meshCols": 10,
+      "meshRows": 12,
+      "src": "./model/parts/arm_R_upper.png",
       "bounds": {
-        "x": 72,
-        "y": 365,
-        "w": 287,
-        "h": 496
+        "x": 114,
+        "y": 367,
+        "w": 243,
+        "h": 346
       },
       "visible": true,
       "opacity": 1
     },
     {
-      "id": "arm_R_raised",
-      "name": "Right Raised Waving Arm",
-      "nameZh": "右举手挥舞臂",
+      "id": "hand_R",
+      "name": "Right Relaxed Hand",
+      "nameZh": "右自然垂手",
       "group": "body",
       "zIndex": 3,
       "pivot": [
-        0.3367579908675799,
-        0.351027397260274
+        0.1797193721263489,
+        0.6757954144839905
       ],
-      "meshCols": 12,
-      "meshRows": 16,
-      "src": "./model/parts/arm_R_raised.png",
+      "meshCols": 8,
+      "meshRows": 8,
+      "src": "./model/parts/hand_R.png",
       "bounds": {
-        "x": 97,
-        "y": 249,
-        "w": 248,
-        "h": 394
+        "x": 74,
+        "y": 752,
+        "w": 122,
+        "h": 107
       },
       "visible": true,
       "opacity": 1
     },
     {
-      "id": "arm_L",
-      "name": "Left Puffy Sleeve & Hand",
-      "nameZh": "左臂与蓬蓬袖",
+      "id": "hand_R_open",
+      "name": "Right Open Waving Hand",
+      "nameZh": "右张开挥手",
       "group": "body",
       "zIndex": 4,
       "pivot": [
-        0.66324200913242,
-        0.351027397260274
+        0.1797193721263489,
+        0.6757954144839905
       ],
-      "meshCols": 12,
-      "meshRows": 16,
-      "src": "./model/parts/arm_L.png",
+      "meshCols": 8,
+      "meshRows": 8,
+      "src": "./model/parts/hand_R_open.png",
       "bounds": {
-        "x": 517,
-        "y": 364,
-        "w": 287,
-        "h": 497
+        "x": 80,
+        "y": 746,
+        "w": 117,
+        "h": 157
       },
       "visible": true,
       "opacity": 1
     },
     {
-      "id": "arm_L_raised",
-      "name": "Left Raised Waving Arm",
-      "nameZh": "左举手挥舞臂",
+      "id": "arm_R_forearm",
+      "name": "Right Forearm & Cuff",
+      "nameZh": "右前臂与袖口",
       "group": "body",
       "zIndex": 5,
+      "pivot": [
+        0.25954940589384407,
+        0.5502356790684987
+      ],
+      "meshCols": 10,
+      "meshRows": 12,
+      "src": "./model/parts/arm_R_forearm.png",
+      "bounds": {
+        "x": 129,
+        "y": 600,
+        "w": 162,
+        "h": 208
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "arm_L_upper",
+      "name": "Left Upper Arm & Sleeve",
+      "nameZh": "左上臂与袖根",
+      "group": "body",
+      "zIndex": 6,
       "pivot": [
         0.66324200913242,
         0.351027397260274
       ],
-      "meshCols": 12,
-      "meshRows": 16,
-      "src": "./model/parts/arm_L_raised.png",
+      "meshCols": 10,
+      "meshRows": 12,
+      "src": "./model/parts/arm_L_upper.png",
       "bounds": {
-        "x": 531,
-        "y": 249,
-        "w": 248,
-        "h": 368
+        "x": 519,
+        "y": 366,
+        "w": 197,
+        "h": 347
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "hand_L",
+      "name": "Left Relaxed Hand",
+      "nameZh": "左自然垂手",
+      "group": "body",
+      "zIndex": 7,
+      "pivot": [
+        0.8189376453666456,
+        0.6757128599262217
+      ],
+      "meshCols": 8,
+      "meshRows": 8,
+      "src": "./model/parts/hand_L.png",
+      "bounds": {
+        "x": 680,
+        "y": 752,
+        "w": 122,
+        "h": 107
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "hand_L_open",
+      "name": "Left Open Waving Hand",
+      "nameZh": "左张开挥手",
+      "group": "body",
+      "zIndex": 8,
+      "pivot": [
+        0.8189376453666456,
+        0.6757128599262217
+      ],
+      "meshCols": 8,
+      "meshRows": 8,
+      "src": "./model/parts/hand_L_open.png",
+      "bounds": {
+        "x": 678,
+        "y": 747,
+        "w": 117,
+        "h": 156
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
+      "id": "arm_L_forearm",
+      "name": "Left Forearm & Cuff",
+      "nameZh": "左前臂与袖口",
+      "group": "body",
+      "zIndex": 9,
+      "pivot": [
+        0.7381755992630832,
+        0.550952281584279
+      ],
+      "meshCols": 10,
+      "meshRows": 12,
+      "src": "./model/parts/arm_L_forearm.png",
+      "bounds": {
+        "x": 585,
+        "y": 601,
+        "w": 162,
+        "h": 207
       },
       "visible": true,
       "opacity": 1
@@ -161,7 +249,7 @@
       "name": "Inner Crop Tee & Cargo Pants",
       "nameZh": "内搭躯干与工装裤",
       "group": "body",
-      "zIndex": 6,
+      "zIndex": 10,
       "pivot": [
         0.5,
         0.3296232876712329
@@ -183,7 +271,7 @@
       "name": "Dynamic Chin Shadow",
       "nameZh": "动态下颌颈影",
       "group": "body",
-      "zIndex": 7,
+      "zIndex": 11,
       "pivot": [
         0.5,
         0.2902397260273973
@@ -206,7 +294,7 @@
       "name": "Streetwear Hoodie Jacket",
       "nameZh": "撞色机能连帽外套",
       "group": "body",
-      "zIndex": 8,
+      "zIndex": 12,
       "pivot": [
         0.5,
         0.3424657534246575
@@ -228,7 +316,7 @@
       "name": "Hip Pouch & Puppy Plush",
       "nameZh": "腰包与小狗挂件（布料物理）",
       "group": "accessory",
-      "zIndex": 9,
+      "zIndex": 13,
       "pivot": [
         0.3938356164383562,
         0.6078767123287672
@@ -250,7 +338,7 @@
       "name": "Crossbody Strap & Retro Camera",
       "nameZh": "斜挎肩带与复古相机",
       "group": "accessory",
-      "zIndex": 10,
+      "zIndex": 14,
       "pivot": [
         0.4309360730593607,
         0.3253424657534247
@@ -272,7 +360,7 @@
       "name": "Right Fluffy Wolf Ear",
       "nameZh": "右蓬松狼耳（弹簧物理）",
       "group": "accessory",
-      "zIndex": 11,
+      "zIndex": 15,
       "pivot": [
         0.4366438356164384,
         0.12628424657534246
@@ -294,7 +382,7 @@
       "name": "Left Fluffy Wolf Ear",
       "nameZh": "左蓬松狼耳（弹簧物理）",
       "group": "accessory",
-      "zIndex": 12,
+      "zIndex": 16,
       "pivot": [
         0.5633561643835616,
         0.12628424657534246
@@ -316,7 +404,7 @@
       "name": "Right Ear (Rear Parallax)",
       "nameZh": "右耳（反视差景深）",
       "group": "head",
-      "zIndex": 13,
+      "zIndex": 17,
       "pivot": [
         0.4195205479452055,
         0.22902397260273974
@@ -338,7 +426,7 @@
       "name": "Left Ear (Rear Parallax)",
       "nameZh": "左耳（反视差景深）",
       "group": "head",
-      "zIndex": 14,
+      "zIndex": 18,
       "pivot": [
         0.5810502283105022,
         0.22902397260273974
@@ -360,7 +448,7 @@
       "name": "Earless Face (4x4 Bezier)",
       "nameZh": "无耳脸部底模（四阶贝塞尔）",
       "group": "head",
-      "zIndex": 15,
+      "zIndex": 19,
       "pivot": [
         0.5,
         0.2825342465753425
@@ -382,7 +470,7 @@
       "name": "Nose (+2.5D Parallax)",
       "nameZh": "鼻尖（高景深视差）",
       "group": "face",
-      "zIndex": 16,
+      "zIndex": 20,
       "pivot": [
         0.5,
         0.23544520547945205
@@ -404,7 +492,7 @@
       "name": "Right Sclera (Mask)",
       "nameZh": "右眼眼白（蒙版）",
       "group": "face",
-      "zIndex": 17,
+      "zIndex": 21,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -426,7 +514,7 @@
       "name": "Left Sclera (Mask)",
       "nameZh": "左眼眼白（蒙版）",
       "group": "face",
-      "zIndex": 18,
+      "zIndex": 22,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -448,7 +536,7 @@
       "name": "Right Iris (Complete Oval)",
       "nameZh": "右眼完整虹膜（果冻物理）",
       "group": "face",
-      "zIndex": 19,
+      "zIndex": 23,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -471,7 +559,7 @@
       "name": "Left Iris (Complete Oval)",
       "nameZh": "左眼完整虹膜（果冻物理）",
       "group": "face",
-      "zIndex": 20,
+      "zIndex": 24,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -494,7 +582,7 @@
       "name": "Right Sub-Sparkle",
       "nameZh": "右眼薄荷次高光",
       "group": "face",
-      "zIndex": 21,
+      "zIndex": 25,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -517,7 +605,7 @@
       "name": "Left Sub-Sparkle",
       "nameZh": "左眼薄荷次高光",
       "group": "face",
-      "zIndex": 22,
+      "zIndex": 26,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -540,7 +628,7 @@
       "name": "Right Jelly Highlight",
       "nameZh": "右眼果冻主高光",
       "group": "face",
-      "zIndex": 23,
+      "zIndex": 27,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -563,7 +651,7 @@
       "name": "Left Jelly Highlight",
       "nameZh": "左眼果冻主高光",
       "group": "face",
-      "zIndex": 24,
+      "zIndex": 28,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -586,7 +674,7 @@
       "name": "Right Starry Overlay",
       "nameZh": "右眼星芒（星星眼）",
       "group": "face",
-      "zIndex": 25,
+      "zIndex": 29,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -609,7 +697,7 @@
       "name": "Left Starry Overlay",
       "nameZh": "左眼星芒（星星眼）",
       "group": "face",
-      "zIndex": 26,
+      "zIndex": 30,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -632,7 +720,7 @@
       "name": "Right Lower Lash",
       "nameZh": "右眼下睫毛",
       "group": "face",
-      "zIndex": 27,
+      "zIndex": 31,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -654,7 +742,7 @@
       "name": "Left Lower Lash",
       "nameZh": "左眼下睫毛",
       "group": "face",
-      "zIndex": 28,
+      "zIndex": 32,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -676,7 +764,7 @@
       "name": "Right Upper Lash & Fold",
       "nameZh": "右眼上睫毛与眼褶（路径变形）",
       "group": "face",
-      "zIndex": 29,
+      "zIndex": 33,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -698,7 +786,7 @@
       "name": "Left Upper Lash & Fold",
       "nameZh": "左眼上睫毛与眼褶（路径变形）",
       "group": "face",
-      "zIndex": 30,
+      "zIndex": 34,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -720,7 +808,7 @@
       "name": "Right Closed Smile",
       "nameZh": "右眼微笑闭眼",
       "group": "face",
-      "zIndex": 31,
+      "zIndex": 35,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -742,7 +830,7 @@
       "name": "Left Closed Smile",
       "nameZh": "左眼微笑闭眼",
       "group": "face",
-      "zIndex": 32,
+      "zIndex": 36,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -764,7 +852,7 @@
       "name": "Mouth Cavity (Mask)",
       "nameZh": "口腔内壁（蒙版）",
       "group": "face",
-      "zIndex": 33,
+      "zIndex": 37,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -786,7 +874,7 @@
       "name": "Mouth Tongue",
       "nameZh": "舌头（蒙版裁剪）",
       "group": "face",
-      "zIndex": 34,
+      "zIndex": 38,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -809,7 +897,7 @@
       "name": "Upper Teeth",
       "nameZh": "上排牙齿（蒙版裁剪）",
       "group": "face",
-      "zIndex": 35,
+      "zIndex": 39,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -832,7 +920,7 @@
       "name": "Open Lip Outline",
       "nameZh": "张口唇线（A/I/E）",
       "group": "face",
-      "zIndex": 36,
+      "zIndex": 40,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -854,7 +942,7 @@
       "name": "Rounded Pout O/U",
       "nameZh": "嘟嘴圆唇（O/U 专用）",
       "group": "face",
-      "zIndex": 37,
+      "zIndex": 41,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -876,7 +964,7 @@
       "name": "Closed Lip Line",
       "nameZh": "闭口微笑唇线",
       "group": "face",
-      "zIndex": 38,
+      "zIndex": 42,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -898,7 +986,7 @@
       "name": "Right Eyebrow (Path)",
       "nameZh": "右眉毛（三点曲线）",
       "group": "face",
-      "zIndex": 39,
+      "zIndex": 43,
       "pivot": [
         0.4520547945205479,
         0.1832191780821918
@@ -920,7 +1008,7 @@
       "name": "Left Eyebrow (Path)",
       "nameZh": "左眉毛（三点曲线）",
       "group": "face",
-      "zIndex": 40,
+      "zIndex": 44,
       "pivot": [
         0.547945205479452,
         0.1832191780821918
@@ -942,7 +1030,7 @@
       "name": "Right Side Hair & Tuft",
       "nameZh": "右侧发与扎发（三段摆）",
       "group": "hair",
-      "zIndex": 41,
+      "zIndex": 45,
       "pivot": [
         0.4252283105022831,
         0.12414383561643835
@@ -964,7 +1052,7 @@
       "name": "Left Side Hair & Tuft",
       "nameZh": "左侧发与扎发（三段摆）",
       "group": "hair",
-      "zIndex": 42,
+      "zIndex": 46,
       "pivot": [
         0.5753424657534246,
         0.12414383561643835
@@ -986,7 +1074,7 @@
       "name": "Heart Earring (Pendulum)",
       "nameZh": "爱心耳环（微摆物理）",
       "group": "accessory",
-      "zIndex": 43,
+      "zIndex": 47,
       "pivot": [
         0.4246575342465753,
         0.2534246575342466
@@ -1008,7 +1096,7 @@
       "name": "Center Bangs & Crown",
       "nameZh": "中刘海与头顶发冠",
       "group": "hair",
-      "zIndex": 44,
+      "zIndex": 48,
       "pivot": [
         0.5,
         0.10273972602739725
@@ -1025,5 +1113,67 @@
       "visible": true,
       "opacity": 1
     }
-  ]
+  ],
+  "armJoints": {
+    "R": {
+      "shoulder": [
+        0.3367579908675799,
+        0.351027397260274
+      ],
+      "elbow": [
+        0.25954940589384407,
+        0.5502356790684987
+      ],
+      "wrist": [
+        0.1797193721263489,
+        0.6757954144839905
+      ],
+      "upperAxisAngle": 1.8536835462961472,
+      "forearmAxisAngle": 2.0157488973352553,
+      "elbowRadiusPx": 61.45,
+      "wristWidthPx": 49.18,
+      "sourceBounds": {
+        "x": 72,
+        "y": 365,
+        "w": 287,
+        "h": 496
+      },
+      "raisedSourceBounds": {
+        "x": 97,
+        "y": 249,
+        "w": 248,
+        "h": 394
+      }
+    },
+    "L": {
+      "shoulder": [
+        0.66324200913242,
+        0.351027397260274
+      ],
+      "elbow": [
+        0.7381755992630832,
+        0.550952281584279
+      ],
+      "wrist": [
+        0.8189376453666456,
+        0.6757128599262217
+      ],
+      "upperAxisAngle": 1.2967618240827472,
+      "forearmAxisAngle": 1.1188140849435824,
+      "elbowRadiusPx": 60.49,
+      "wristWidthPx": 48.95,
+      "sourceBounds": {
+        "x": 517,
+        "y": 364,
+        "w": 287,
+        "h": 497
+      },
+      "raisedSourceBounds": {
+        "x": 531,
+        "y": 249,
+        "w": 248,
+        "h": 368
+      }
+    }
+  }
 }

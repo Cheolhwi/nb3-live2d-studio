@@ -370,8 +370,8 @@ export async function runAutoDecompose({
     });
     await Promise.all(workers);
 
-    // Stage 3: Universal chroma-key matting + auto-landmark Live2D part extraction
-    emit({ stage: 'rig', layerId: 'process_rig', status: 'running', message: 'Stage 3: 正在执行 2K 反混色抠像、自动地标定位与 40+ 微件拆分...' });
+    // Stage 3: Universal chroma-key matting + auto-landmark Live2D part extraction + 3-segment arm joint splitting
+    emit({ stage: 'rig', layerId: 'process_rig', status: 'running', message: 'Stage 3: 正在执行 2K 反混色抠像、自动地标定位、三段式关节臂拆分与 45+ 微件生成...' });
     await runPythonRigProcessor({
       rawDir,
       outDir: modelDir,
@@ -381,13 +381,36 @@ export async function runAutoDecompose({
       onLog: (line) => emit({ stage: 'rig', message: line }),
     });
 
+    // Guarantee 3-segment arm joints exist even if an upstream rig script skipped them
+    const manifestPath = path.join(modelDir, 'rig.json');
+    let manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+    if (!manifest.armJoints) {
+      await new Promise((resolve, reject) => {
+        const scriptPath = path.join(ROOT, 'scripts', 'universal_process_rig.py');
+        const splitArgs = [scriptPath, '--split-arm-joints', '--model-dir', modelDir];
+        if (verifyDir) splitArgs.push('--verify-out', path.join(verifyDir, 'verify_arm_joints.png'));
+        const proc = spawn('python3', splitArgs);
+        let stderr = '';
+        proc.stdout.on('data', (d) => {
+          for (const line of d.toString().split('\n').filter(Boolean)) {
+            emit({ stage: 'rig', message: line });
+          }
+        });
+        proc.stderr.on('data', (d) => (stderr += d.toString()));
+        proc.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`--split-arm-joints exited ${code}: ${stderr.slice(0, 500)}`));
+        });
+      });
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+    }
+
     completed = totalSteps;
-    const manifest = JSON.parse(fs.readFileSync(path.join(modelDir, 'rig.json'), 'utf-8'));
     emit({
       stage: 'done',
       status: 'done',
       partCount: manifest.parts.length,
-      message: `全部拆件完成！共生成 ${manifest.parts.length} 个独立 RGBA Live2D 部件。`,
+      message: `全部拆件完成！共生成 ${manifest.parts.length} 个独立 RGBA Live2D 部件（含三段式关节臂）。`,
     });
     return manifest;
   } finally {

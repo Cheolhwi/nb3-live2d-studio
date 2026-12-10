@@ -45,7 +45,9 @@ export type ParamId =
   | 'ParamCameraSway'
   | 'ParamEyeJellyX'
   | 'ParamEyeJellyY'
-  | 'ParamLashWiggle';
+  | 'ParamLashWiggle'
+  | 'ParamHandLSwing'
+  | 'ParamHandRSwing';
 
 export type ParamGroupId = 'head' | 'eyes' | 'brows' | 'mouth' | 'body' | 'physics';
 
@@ -87,6 +89,18 @@ export interface Live2DPartMeta {
   clipBy?: string;
 }
 
+export interface ArmJointRig {
+  shoulder: [number, number];
+  elbow: [number, number];
+  wrist: [number, number];
+  upperAxisAngle: number;
+  forearmAxisAngle: number;
+  elbowRadiusPx: number;
+  wristWidthPx: number;
+  sourceBounds?: PartRect;
+  raisedSourceBounds?: PartRect;
+}
+
 export interface RigManifest {
   modelName: string;
   version: string;
@@ -98,6 +112,10 @@ export interface RigManifest {
   eyeRCenter: [number, number];
   mouthCenter: [number, number];
   parts: Live2DPartMeta[];
+  armJoints?: {
+    R?: ArmJointRig;
+    L?: ArmJointRig;
+  };
 }
 
 export interface ExpressionPreset {
@@ -257,6 +275,8 @@ export const PARAM_DEFINITIONS: ParamDefinition[] = [
   { id: 'ParamEyeJellyX', label: 'Eye Jelly X', labelZh: '眼部高光 X', group: 'physics', min: -1.2, max: 1.2, defaultValue: 0, step: 0.01, readOnlyPhysics: true },
   { id: 'ParamEyeJellyY', label: 'Eye Jelly Y', labelZh: '眼部高光 Y', group: 'physics', min: -1.2, max: 1.2, defaultValue: 0, step: 0.01, readOnlyPhysics: true },
   { id: 'ParamLashWiggle', label: 'Lash Wiggle', labelZh: '睫毛微颤', group: 'physics', min: -1.2, max: 1.2, defaultValue: 0, step: 0.01, readOnlyPhysics: true },
+  { id: 'ParamHandLSwing', label: 'Left Wrist Lag', labelZh: '左手腕惯性', group: 'physics', min: -1, max: 1, defaultValue: 0, step: 0.01, readOnlyPhysics: true },
+  { id: 'ParamHandRSwing', label: 'Right Wrist Lag', labelZh: '右手腕惯性', group: 'physics', min: -1, max: 1, defaultValue: 0, step: 0.01, readOnlyPhysics: true },
 ];
 
 export function createDefaultParams(): ParamValues {

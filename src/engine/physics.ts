@@ -62,6 +62,15 @@ export class Live2DPhysicsEngine {
     { length: 0.45, reaction: 1.5, damping: 5.8, stiffness: 120, scale: 1.0 },
   ]);
 
+  // Lightweight spring-damper wrist pendulums driven by forearm + upper-arm angular velocity
+  private handLChain = new MultiPendulumChain([
+    { length: 0.50, reaction: 1.15, damping: 7.2, stiffness: 78, scale: 1.0 },
+  ]);
+
+  private handRChain = new MultiPendulumChain([
+    { length: 0.50, reaction: 1.15, damping: 7.2, stiffness: 78, scale: 1.0 },
+  ]);
+
   private prevAngleX = 0;
   private prevAngleY = 0;
   private prevAngleZ = 0;
@@ -71,6 +80,10 @@ export class Live2DPhysicsEngine {
   private prevGazeX = 0;
   private prevGazeY = 0;
   private prevEyeOpen = 1;
+  private prevArmL = 0;
+  private prevArmR = 0;
+  private prevArmLBend = 0;
+  private prevArmRBend = 0;
 
   private elapsed = 0;
   private blinkTimer = 2.4;
@@ -89,7 +102,13 @@ export class Live2DPhysicsEngine {
     this.eyeJellyXChain.reset();
     this.eyeJellyYChain.reset();
     this.lashWiggleChain.reset();
+    this.handLChain.reset();
+    this.handRChain.reset();
     this.prevBodyOffsetY = 0;
+    this.prevArmL = 0;
+    this.prevArmR = 0;
+    this.prevArmLBend = 0;
+    this.prevArmRBend = 0;
     this.blinkPhase = -1;
     this.blinkTimer = 2.2;
     this.autoBreathWeight = 1;
@@ -166,6 +185,10 @@ export class Live2DPhysicsEngine {
 
     // 3. Coupled Multi-Stage Pendulums
     const curBodyOffsetY = Number.isFinite(out.ParamBodyOffsetY) ? out.ParamBodyOffsetY : 0;
+    const curArmL = Number.isFinite(out.ParamArmL) ? out.ParamArmL : 0;
+    const curArmR = Number.isFinite(out.ParamArmR) ? out.ParamArmR : 0;
+    const curArmLBend = Number.isFinite(out.ParamArmLBend) ? out.ParamArmLBend : 0;
+    const curArmRBend = Number.isFinite(out.ParamArmRBend) ? out.ParamArmRBend : 0;
     if (config.enabled) {
       const vx = (out.ParamAngleX - this.prevAngleX) / dt;
       const vy = (out.ParamAngleY - this.prevAngleY) / dt;
@@ -284,6 +307,19 @@ export class Live2DPhysicsEngine {
       const lashImpulse = (vEyeOpen * 0.72 - vz * 0.018) * 16 * jellyMult;
       const [lashOut] = this.lashWiggleChain.step(dt, 0, lashImpulse, 1.0, 1.0);
       out.ParamLashWiggle = clampPhys(lashOut);
+
+      // Wrist-lag spring-damper pendulums driven by shoulder + elbow angular velocity (~8-16 deg trailing follow-through)
+      const clampHand = (v: number): number => (Number.isFinite(v) ? Math.tanh(v) : 0);
+      const vArmL = Math.max(-12, Math.min(12, (curArmL - this.prevArmL) / dt));
+      const vArmR = Math.max(-12, Math.min(12, (curArmR - this.prevArmR) / dt));
+      const vArmLBend = Math.max(-12, Math.min(12, (curArmLBend - this.prevArmLBend) / dt));
+      const vArmRBend = Math.max(-12, Math.min(12, (curArmRBend - this.prevArmRBend) / dt));
+      const omegaL = Math.max(-12, Math.min(12, vArmLBend * 1.98 + vArmL * 1.12));
+      const omegaR = Math.max(-12, Math.min(12, vArmRBend * 1.98 + vArmR * 1.12));
+      const [handLOut] = this.handLChain.step(dt, 0, -omegaL * 42, 1.0, 1.0);
+      const [handROut] = this.handRChain.step(dt, 0, -omegaR * 42, 1.0, 1.0);
+      out.ParamHandLSwing = clampHand(handLOut);
+      out.ParamHandRSwing = clampHand(handROut);
     }
 
     this.prevAngleX = out.ParamAngleX;
@@ -295,6 +331,10 @@ export class Live2DPhysicsEngine {
     this.prevGazeX = out.ParamEyeBallX;
     this.prevGazeY = out.ParamEyeBallY;
     this.prevEyeOpen = (out.ParamEyeLOpen + out.ParamEyeROpen) * 0.5;
+    this.prevArmL = curArmL;
+    this.prevArmR = curArmR;
+    this.prevArmLBend = curArmLBend;
+    this.prevArmRBend = curArmRBend;
 
     return out;
   }

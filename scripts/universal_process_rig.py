@@ -15,6 +15,7 @@ Usage:
 
 import argparse
 import json
+import math
 from collections import deque
 from pathlib import Path
 
@@ -494,6 +495,1329 @@ def add_raised_arms_to_model(
         render_raised_arms_verify(model_dir, manifest, verify_out)
 
     print(f"[RaisedArms] Updated {rig_path} ({len(updated_parts)} total parts)")
+    return manifest
+
+
+def _rgb_to_ycbcr(rgb: np.ndarray) -> np.ndarray:
+    r = rgb[..., 0]
+    g = rgb[..., 1]
+    b = rgb[..., 2]
+    y = 0.299 * r + 0.587 * g + 0.114 * b
+    cb = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0
+    cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0
+    return np.stack([y, cb, cr], axis=-1)
+
+
+def _calibrate_skin_from_face(face_rgba: np.ndarray | None) -> dict:
+    """Automatically sample median skin RGB/YCbCr & warmth range from face_base.png (100% character-agnostic)."""
+    if face_rgba is not None:
+        fg = face_rgba[:, :, 3] > 200
+        if int(fg.sum()) < 50:
+            fg = face_rgba[:, :, 3] > 100
+        if int(fg.sum()) >= 30:
+            f_rgb = face_rgba[fg, :3].astype(np.float32)
+            f_ycc = _rgb_to_ycbcr(f_rgb)
+            skin_rgb = np.median(f_rgb, axis=0)
+            skin_ycc = np.median(f_ycc, axis=0)
+            f_warm = f_ycc[:, 2] - f_ycc[:, 1]
+            warm_p10 = float(np.percentile(f_warm, 10))
+            warm_min = max(4.0, warm_p10 - 2.0) if warm_p10 > 5.0 else (warm_p10 - 3.0)
+            y_min = min(120.0, float(np.percentile(f_ycc[:, 0], 5)) - 45.0)
+            return {
+                "skin_rgb": skin_rgb,
+                "skin_ycc": skin_ycc,
+                "warm_min": warm_min,
+                "y_min": y_min,
+            }
+    # Safe generic fallback if face_base is unavailable
+    skin_rgb = np.array([245.0, 224.0, 212.0], dtype=np.float32)
+    return {
+        "skin_rgb": skin_rgb,
+        "skin_ycc": _rgb_to_ycbcr(skin_rgb),
+        "warm_min": 6.0,
+        "y_min": 100.0,
+    }
+
+
+def _compute_skin_mask(rgba: np.ndarray, skin_stats: dict, relaxed: bool = False) -> np.ndarray:
+    fg = rgba[:, :, 3] > 24
+    if not np.any(fg):
+        return np.zeros(rgba.shape[:2], dtype=bool)
+    rgb = rgba[:, :, :3].astype(np.float32)
+    ycc = _rgb_to_ycbcr(rgb)
+    skin_rgb = skin_stats["skin_rgb"]
+    skin_ycc = skin_stats["skin_ycc"]
+    d_rgb = np.linalg.norm(rgb - skin_rgb, axis=-1)
+    d_chr = np.hypot(ycc[..., 1] - skin_ycc[1], ycc[..., 2] - skin_ycc[2])
+    warm = ycc[..., 2] - ycc[..., 1]
+    if not relaxed:
+        return (
+            fg &
+            (d_chr < 12.5) &
+            (d_rgb < 78.0) &
+            (warm >= skin_stats["warm_min"]) &
+            (ycc[..., 0] > skin_stats["y_min"])
+        )
+    return (
+        fg &
+        (d_chr < 16.5) &
+        (d_rgb < 96.0) &
+        (warm >= skin_stats["warm_min"] - 2.5) &
+        (ycc[..., 0] > skin_stats["y_min"] - 18.0)
+    )
+
+
+def _find_connected_components(mask: np.ndarray, min_area: int = 1) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Return 8-connected components as list of (ys, xs) arrays sorted largest-first."""
+    ys_all, xs_all = np.where(mask)
+    if len(xs_all) == 0:
+        return []
+    y0, y1 = int(ys_all.min()), int(ys_all.max()) + 1
+    x0, x1 = int(xs_all.min()), int(xs_all.max()) + 1
+    sub = mask[y0:y1, x0:x1]
+    sh, sw = sub.shape
+    visited = np.zeros_like(sub, dtype=bool)
+    comps = []
+    for sy in range(sh):
+        for sx in range(sw):
+            if sub[sy, sx] and not visited[sy, sx]:
+                q = deque([(sy, sx)])
+                visited[sy, sx] = True
+                cys = []
+                cxs = []
+                while q:
+                    cy, cx = q.popleft()
+                    cys.append(cy + y0)
+                    cxs.append(cx + x0)
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            if dy == 0 and dx == 0:
+                                continue
+                            ny, nx = cy + dy, cx + dx
+                            if 0 <= ny < sh and 0 <= nx < sw and sub[ny, nx] and not visited[ny, nx]:
+                                visited[ny, nx] = True
+                                q.append((ny, nx))
+                if len(cxs) >= min_area:
+                    comps.append((np.array(cys, dtype=np.int32), np.array(cxs, dtype=np.int32)))
+    comps.sort(key=lambda c: len(c[0]), reverse=True)
+    return comps
+
+
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray | float) -> np.ndarray | float:
+    t = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _affine_warp_rgba(
+    src_rgba: np.ndarray,
+    out_w: int,
+    out_h: int,
+    src_origin: tuple[float, float],
+    dst_origin: tuple[float, float],
+    scale: float,
+    angle_rad: float,
+) -> np.ndarray:
+    """
+    Premultiplied-alpha bicubic affine warp mapping:
+      p_dst = dst_origin + scale * R(angle_rad) @ (p_src - src_origin)
+    with R(a) = [[cos a, -sin a], [sin a, cos a]] (matching WebGL rotate2D).
+    """
+    inv_s = 1.0 / max(scale, 1e-4)
+    c = math.cos(-angle_rad)
+    s = math.sin(-angle_rad)
+    sx0, sy0 = src_origin
+    dx0, dy0 = dst_origin
+    a = inv_s * c
+    b = -inv_s * s
+    tx = sx0 - a * dx0 - b * dy0
+    d = inv_s * s
+    e = inv_s * c
+    ty = sy0 - d * dx0 - e * dy0
+    coeffs = (a, b, tx, d, e, ty)
+
+    arr = src_rgba.astype(np.float32)
+    alpha = arr[:, :, 3:4] / 255.0
+    pm = np.zeros_like(arr)
+    pm[:, :, :3] = arr[:, :, :3] * alpha
+    pm[:, :, 3] = arr[:, :, 3]
+
+    warped = np.zeros((out_h, out_w, 4), dtype=np.float32)
+    for ch in range(4):
+        ch_im = Image.fromarray(np.clip(np.round(pm[:, :, ch]), 0, 255).astype(np.uint8), "L")
+        w_im = ch_im.transform((out_w, out_h), Image.Transform.AFFINE, coeffs, resample=Image.Resampling.BICUBIC)
+        warped[:, :, ch] = np.array(w_im, dtype=np.float32)
+
+    out_a = warped[:, :, 3:4] / 255.0
+    out = np.zeros((out_h, out_w, 4), dtype=np.uint8)
+    valid = out_a[:, :, 0] > 0.012
+    out[valid, :3] = np.clip(np.round(warped[valid, :3] / out_a[valid]), 0, 255).astype(np.uint8)
+    out[:, :, 3] = np.clip(np.round(warped[:, :, 3]), 0, 255).astype(np.uint8)
+    out[~valid, :4] = 0
+    return out
+
+
+def _add_wrist_stem_tab(
+    hand_rgba: np.ndarray,
+    wrist_pt: tuple[float, float],
+    u_axis: tuple[float, float],
+    u_perp: tuple[float, float],
+    wrist_half_w: float,
+    skin_stats: dict,
+    cuff_clip_mask: np.ndarray | None = None,
+    tab_len: float = 20.0,
+) -> np.ndarray:
+    """
+    Composite a seamless proximal wrist-stem extension tab BEHIND hand_rgba by sampling
+    the actual lateral RGB/outline profile of the hand's wrist cross-section and extruding
+    it proximally into the sleeve cuff. Guarantees zero step/notch, zero stippled seam,
+    and zero gap when rotating +/-25 deg inside the cuff.
+    """
+    H, W = hand_rgba.shape[:2]
+    wx, wy = wrist_pt
+    ux, uy = u_axis
+    px, py = u_perp
+
+    # Restrict work to a small ROI around wrist_pt
+    pad = int(math.ceil(max(tab_len + 14.0, wrist_half_w * 2.2) + 20))
+    x0, x1 = max(0, int(math.floor(wx)) - pad), min(W, int(math.ceil(wx)) + pad + 1)
+    y0, y1 = max(0, int(math.floor(wy)) - pad), min(H, int(math.ceil(wy)) + pad + 1)
+    if x1 <= x0 or y1 <= y0:
+        return hand_rgba
+
+    sub = hand_rgba[y0:y1, x0:x1]
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    t_w = (xx - wx) * ux + (yy - wy) * uy
+    s_w = (xx - wx) * px + (yy - wy) * py
+
+    opaque = sub[:, :, 3] > 170
+    # Find the clean proximal wrist anchor band t_anchor where the hand reaches full wrist width
+    t_anchor = 1.0
+    s_lo = -wrist_half_w * 0.95
+    s_hi = wrist_half_w * 0.95
+    min_expected_w = max(10.0, 1.15 * wrist_half_w)
+    max_allowed_w = max(2.35 * wrist_half_w, 52.0)
+
+    found_slice = False
+    for tc in np.arange(-4.0, 13.0, 1.5):
+        sl = opaque & (t_w >= tc) & (t_w <= tc + 3.5) & (np.abs(s_w) <= wrist_half_w * 1.8)
+        if int(sl.sum()) >= 14:
+            sv = s_w[sl]
+            lo_c = float(np.percentile(sv, 2))
+            hi_c = float(np.percentile(sv, 98))
+            if (hi_c - lo_c) >= min_expected_w * 0.72:
+                t_anchor = float(tc)
+                s_lo, s_hi = lo_c, hi_c
+                found_slice = True
+                break
+
+    if not found_slice:
+        wrist_zone = opaque & (t_w >= -4.0) & (t_w <= 16.0) & (np.abs(s_w) <= wrist_half_w * 1.6)
+        if int(wrist_zone.sum()) >= 12:
+            sv = s_w[wrist_zone]
+            tv = t_w[wrist_zone]
+            t_anchor = float(np.percentile(tv, 15))
+            s_lo = float(np.percentile(sv, 2))
+            s_hi = float(np.percentile(sv, 98))
+
+    # Clamp width gently so thumb/palm flare never distorts wrist stem
+    if (s_hi - s_lo) > max_allowed_w:
+        s_c = 0.5 * (s_lo + s_hi)
+        s_lo = s_c - 0.5 * max_allowed_w
+        s_hi = s_c + 0.5 * max_allowed_w
+
+    s_mid = 0.5 * (s_lo + s_hi)
+    tab_hw = max(7.0, 0.5 * (s_hi - s_lo))
+
+    # Sample lateral 1D RGB profile directly from the clean wrist band [t_anchor + 0.5, t_anchor + 6.5]
+    # so the side outlines and skin shading gradient continue seamlessly into the cuff!
+    sample_band = opaque & (t_w >= t_anchor + 0.5) & (t_w <= t_anchor + 6.5) & (s_w >= s_lo - 1.5) & (s_w <= s_hi + 1.5)
+    if int(sample_band.sum()) < 15:
+        sample_band = opaque & (t_w >= t_anchor - 1.0) & (t_w <= t_anchor + 12.0) & (s_w >= s_lo - 2.0) & (s_w <= s_hi + 2.0)
+
+    n_bins = max(16, int(round(2.0 * tab_hw)) + 3)
+    s_grid = np.linspace(s_lo, s_hi, n_bins, dtype=np.float32)
+    prof_rgb = np.full((n_bins, 3), np.nan, dtype=np.float32)
+
+    if int(sample_band.sum()) >= 12:
+        sb_s = s_w[sample_band]
+        sb_rgb = sub[sample_band, :3].astype(np.float32)
+        sb_lum = 0.299 * sb_rgb[:, 0] + 0.587 * sb_rgb[:, 1] + 0.114 * sb_rgb[:, 2]
+        bright_sel = sb_lum >= np.percentile(sb_lum, 35)
+        fallback_rgb = np.median(sb_rgb[bright_sel], axis=0) if np.any(bright_sel) else np.median(sb_rgb, axis=0)
+        bin_step = (s_hi - s_lo) / max(n_bins - 1, 1)
+        for bi, sc in enumerate(s_grid):
+            sel = np.abs(sb_s - sc) <= max(1.1, bin_step * 0.9)
+            if int(sel.sum()) >= 1:
+                prof_rgb[bi] = np.median(sb_rgb[sel], axis=0)
+        valid_b = ~np.isnan(prof_rgb[:, 0])
+        if np.any(valid_b):
+            idx_all = np.arange(n_bins)
+            for c in range(3):
+                prof_rgb[:, c] = np.interp(idx_all, idx_all[valid_b], prof_rgb[valid_b, c])
+        else:
+            prof_rgb[:] = fallback_rgb
+    else:
+        prof_rgb[:] = skin_stats["skin_rgb"]
+
+    # Gentle 1-2-1 smoothing on interior bins (preserving crisp outer side outlines!)
+    if n_bins >= 5:
+        sm = prof_rgb.copy()
+        sm[2:-2] = 0.25 * prof_rgb[1:-3] + 0.5 * prof_rgb[2:-2] + 0.25 * prof_rgb[3:-1]
+        prof_rgb = sm
+
+    # Taper ONLY deep inside the cuff (more than 10px proximal to t_anchor)
+    prox_depth = np.maximum(0.0, (t_anchor - 10.0) - t_w)
+    end_taper = np.clip(1.0 - (prox_depth / max(tab_len - 8.0, 6.0)) ** 2 * 0.20, 0.76, 1.0)
+    local_hw = tab_hw * end_taper
+
+    # Map pixel lateral coordinate into the sampled wrist profile (accounting for deep proximal taper)
+    s_rel = (s_w - s_mid) / np.maximum(end_taper, 0.5)
+    u_bin = np.clip((s_rel + tab_hw) / max(2.0 * tab_hw, 1e-4) * (n_bins - 1), 0.0, n_bins - 1.001)
+    bi0 = np.floor(u_bin).astype(np.int32)
+    bi1 = np.minimum(bi0 + 1, n_bins - 1)
+    bf = (u_bin - bi0)[:, :, None]
+    sampled_rgb = prof_rgb[bi0] * (1.0 - bf) + prof_rgb[bi1] * bf
+
+    # Smooth alpha envelope: t_w in [t_anchor - tab_len, t_anchor + 5.0]
+    a_prox = _smoothstep(t_anchor - tab_len, t_anchor - tab_len + 2.5, t_w)
+    a_dist = _smoothstep(t_anchor + 6.0, t_anchor + 1.5, t_w)
+    a_lat = _smoothstep(local_hw + 0.9, local_hw - 0.7, np.abs(s_w - s_mid))
+    tab_a = a_prox * a_dist * a_lat
+
+    # For resting hand, clip proximal stem strictly inside the original cuff silhouette so rest pose has 0 extra pixels
+    if cuff_clip_mask is not None:
+        clip_sub = erode_bool(cuff_clip_mask[y0:y1, x0:x1], 1).astype(np.float32)
+        clip_soft = np.array(
+            Image.fromarray((clip_sub * 255).astype(np.uint8), "L").filter(ImageFilter.GaussianBlur(radius=0.8)),
+            dtype=np.float32,
+        ) / 255.0
+        # Apply clip only proximal to t_anchor + 1.0
+        prox_blend = _smoothstep(t_anchor + 1.5, t_anchor - 0.5, t_w)
+        tab_a = tab_a * (1.0 - prox_blend * (1.0 - clip_soft))
+
+    if not np.any(tab_a > 0.01):
+        return hand_rgba
+
+    # Subtle cuff-interior shadow toward the far proximal tip
+    shade = 0.90 + 0.10 * np.clip((t_w - (t_anchor - tab_len)) / max(tab_len, 1.0), 0.0, 1.0)
+    tab_rgb = sampled_rgb * shade[:, :, None]
+
+    # Porter-Duff composite: existing hand OVER tab (never alters opaque hand pixels!)
+    fg_a = sub[:, :, 3:4].astype(np.float32) / 255.0
+    fg_rgb = sub[:, :, :3].astype(np.float32)
+    bg_a = tab_a[:, :, None]
+    out_a = fg_a + bg_a * (1.0 - fg_a)
+    safe_a = np.maximum(out_a, 1e-5)
+    out_rgb = (fg_rgb * fg_a + tab_rgb * bg_a * (1.0 - fg_a)) / safe_a
+
+    res = hand_rgba.copy()
+    valid = out_a[:, :, 0] > 0.015
+    sub_out = np.zeros_like(sub)
+    sub_out[valid, :3] = np.clip(np.round(out_rgb[valid]), 0, 255).astype(np.uint8)
+    sub_out[:, :, 3] = np.clip(np.round(out_a[:, :, 0] * 255.0), 0, 255).astype(np.uint8)
+    sub_out[~valid] = 0
+    res[y0:y1, x0:x1] = sub_out
+    return res
+
+
+def _extract_open_hand_from_raised(
+    raised_rgba: np.ndarray,
+    is_left: bool,
+    wrist_pt: tuple[float, float],
+    forearm_axis_angle: float,
+    wrist_half_w: float,
+    skin_stats: dict,
+    out_w: int,
+    out_h: int,
+    tuck_px: float = 4.0,
+) -> tuple[np.ndarray | None, dict]:
+    """
+    Extract ONLY the wrist-distal open palm hand from arm_X_raised.png, strip any raised
+    cuff-edge residue, align & tuck its wrist base cleanly inside wrist_pt via pure 2D rotation
+    (preserving thumb chirality so thumb faces INWARD toward face when waving!), and extrude
+    a seamless full-width wrist-stem tab.
+    """
+    fg = raised_rgba[:, :, 3] > 24
+    if int(fg.sum()) < 200:
+        return None, {}
+
+    rgb_r = raised_rgba[:, :, :3].astype(np.float32)
+    ycc_r = _rgb_to_ycbcr(rgb_r)
+    lum_r = ycc_r[:, :, 0]
+    gb_r = rgb_r[:, :, 1] - rgb_r[:, :, 2]
+
+    skin_strict = _compute_skin_mask(raised_rgba, skin_stats, relaxed=False)
+    # Reject magenta-pink cuff highlights if face skin is warm peachy (G > B)
+    face_gb = float(skin_stats["skin_rgb"][1] - skin_stats["skin_rgb"][2])
+    if face_gb >= 4.0:
+        skin_strict = skin_strict & (gb_r >= -1.0)
+    skin_comps = _find_connected_components(skin_strict, min_area=120)
+    if not skin_comps:
+        skin_relaxed = _compute_skin_mask(raised_rgba, skin_stats, relaxed=True)
+        skin_comps = _find_connected_components(skin_relaxed, min_area=120)
+    if not skin_comps:
+        return None, {}
+
+    # Pick the largest distal (highest-up / lowest-y) substantial skin component
+    # (for raised arms, the open palm is always near the top of the sprite)
+    best_comp = skin_comps[0]
+    if len(skin_comps) > 1:
+        cands = [c for c in skin_comps[:3] if len(c[0]) >= len(skin_comps[0][0]) * 0.35]
+        best_comp = min(cands, key=lambda c: float(c[0].mean())) if cands else skin_comps[0]
+
+    hand_core = np.zeros(raised_rgba.shape[:2], dtype=bool)
+    hand_core[best_comp[0], best_comp[1]] = True
+
+    # Separate the thick cuff/sleeve body by eroding non-hand foreground by 2px so thin 1-3px
+    # dark finger outlines detach cleanly from the cuff!
+    non_hand = fg & (~hand_core)
+    cuff_eroded = erode_bool(non_hand, 2)
+    cuff_comps = _find_connected_components(cuff_eroded, min_area=60)
+    cuff_mask = np.zeros(raised_rgba.shape[:2], dtype=bool)
+    if cuff_comps:
+        cuff_core = np.zeros(raised_rgba.shape[:2], dtype=bool)
+        # Keep all substantial sleeve/cuff components (handles lace/cuff split into multiple sub-regions)
+        max_ca = len(cuff_comps[0][0])
+        for cys, cxs in cuff_comps:
+            if len(cys) >= max(80, int(max_ca * 0.05)):
+                cuff_core[cys, cxs] = True
+        cuff_mask = dilate_bool(cuff_core, 2) & fg
+
+    # Strip cuff-contact residue (dark cuff outline, pink/white lace fringe) within 2px of cuff_mask
+    # while preserving 100% of dark finger outlines & palm shadows away from the cuff!
+    cuff_rim = dilate_bool(cuff_mask, 2)
+    skin_relaxed = _compute_skin_mask(raised_rgba, skin_stats, relaxed=True)
+    if face_gb >= 4.0:
+        skin_relaxed = skin_relaxed & (gb_r >= -1.0)
+    rim_clean_skin = cuff_rim & (~cuff_mask) & skin_relaxed & (lum_r > 145.0)
+    cand_hand = (
+        (fg & (~cuff_rim) & dilate_bool(hand_core, 5)) |
+        (hand_core & (~cuff_rim)) |
+        rim_clean_skin
+    )
+    h_comps = _find_connected_components(cand_hand, min_area=100)
+    if not h_comps:
+        return None, {}
+    hand_mask = np.zeros(raised_rgba.shape[:2], dtype=bool)
+    hand_mask[h_comps[0][0], h_comps[0][1]] = True
+
+    # Keep 1px anti-aliased outer fringe ONLY away from the cuff cut!
+    aa_mask = hand_mask | (dilate_bool(hand_mask, 1) & (raised_rgba[:, :, 3] > 6) & (~cuff_rim))
+    hand_crop = mask_region(raised_rgba, aa_mask)
+
+    # Detect exact clean wrist base W_open where trimmed hand_mask meets cuff_rim
+    wrist_contact = hand_mask & dilate_bool(cuff_mask, 5)
+    if int(wrist_contact.sum()) >= 8:
+        wys, wxs = np.where(wrist_contact)
+        w_open_x, w_open_y = float(np.mean(wxs)), float(np.mean(wys))
+    else:
+        # Fallback: bottom 12% of hand_mask
+        hys_all, hxs_all = np.where(hand_mask)
+        y_cut = float(np.percentile(hys_all, 88))
+        bot = hys_all >= y_cut
+        w_open_x, w_open_y = float(np.mean(hxs_all[bot])), float(np.mean(hys_all[bot]))
+        wys, wxs = hys_all[bot], hxs_all[bot]
+
+    hys, hxs = np.where(hand_mask)
+    dists = np.hypot(hxs - w_open_x, hys - w_open_y)
+    L_open = float(np.percentile(dists, 99.5))
+    if L_open < 20.0:
+        return None, {}
+
+    # Pointing axis from wrist base to distal finger cluster (top 15% furthest pixels -> aligns with middle fingers!)
+    far_sel = dists >= np.percentile(dists, 85)
+    fx_open = float(np.mean(hxs[far_sel]))
+    fy_open = float(np.mean(hys[far_sel]))
+    ang_open = math.atan2(fy_open - w_open_y, fx_open - w_open_x)
+
+    # Measure wrist base width w_open & center cleanly perpendicular to ang_open
+    u_ox, u_oy = math.cos(ang_open), math.sin(ang_open)
+    p_ox, p_oy = -u_oy, u_ox
+    t_all = (hxs - w_open_x) * u_ox + (hys - w_open_y) * u_oy
+    s_all = (hxs - w_open_x) * p_ox + (hys - w_open_y) * p_oy
+    # Sample clean proximal wrist band t in [0, 8] to re-center w_open laterally
+    w_band = (t_all >= -2.0) & (t_all <= 8.0)
+    if int(w_band.sum()) >= 10:
+        sb = s_all[w_band]
+        s_shift = 0.5 * (float(np.percentile(sb, 4)) + float(np.percentile(sb, 96)))
+        w_open_x += p_ox * s_shift
+        w_open_y += p_oy * s_shift
+        w_open = float(np.percentile(sb, 96) - np.percentile(sb, 4))
+    else:
+        ws = (wxs - w_open_x) * p_ox + (wys - w_open_y) * p_oy
+        w_open = float(np.percentile(ws, 95) - np.percentile(ws, 5)) if len(ws) >= 4 else (2.0 * wrist_half_w)
+
+    # Check thumb chirality in raised pose (mid-palm band d in [0.35, 0.72]*L_open):
+    # Thumb sticks out laterally on the INWARD side toward face:
+    #   R (viewer's left, is_left=False): inward = +x -> +perp (since hand points UP, -uy > 0)
+    #   L (viewer's right, is_left=True): inward = -x -> -perp (since hand points UP, -uy > 0)
+    mid_band = (dists >= 0.35 * L_open) & (dists <= 0.72 * L_open)
+    s_mid = (hxs[mid_band] - w_open_x) * p_ox + (hys[mid_band] - w_open_y) * p_oy
+    s_pos_max = float(np.percentile(s_mid, 98)) if len(s_mid) > 10 else 0.0
+    s_neg_min = float(np.percentile(s_mid, 2)) if len(s_mid) > 10 else 0.0
+    thumb_inward = (s_pos_max > abs(s_neg_min)) if not is_left else (abs(s_neg_min) > s_pos_max)
+
+    # Scale gently to match resting wrist width (clamped to [0.95, 1.05] to preserve true anatomical hand size)
+    target_w = 2.0 * wrist_half_w
+    scale = float(np.clip(target_w / max(w_open, 10.0), 0.95, 1.05))
+    delta_rad = forearm_axis_angle - ang_open
+
+    u_ax = (math.cos(forearm_axis_angle), math.sin(forearm_axis_angle))
+    u_pp = (-u_ax[1], u_ax[0])
+    # Tuck the trimmed wrist base slightly proximally inside the resting sleeve cuff so
+    # zero cuff-lip gap or cut transition is ever exposed (even for curved or scalloped cuffs!)
+    dst_wrist = (wrist_pt[0] - u_ax[0] * tuck_px, wrist_pt[1] - u_ax[1] * tuck_px)
+
+    warped = _affine_warp_rgba(
+        hand_crop,
+        out_w=out_w,
+        out_h=out_h,
+        src_origin=(w_open_x, w_open_y),
+        dst_origin=dst_wrist,
+        scale=scale,
+        angle_rad=delta_rad,
+    )
+
+    eff_hw = max(wrist_half_w, 0.5 * w_open * scale)
+    warped = _add_wrist_stem_tab(
+        warped, dst_wrist, u_ax, u_pp, eff_hw, skin_stats, cuff_clip_mask=None, tab_len=22.0
+    )
+
+    meta = {
+        "w_open": round(w_open, 2),
+        "L_open": round(L_open, 2),
+        "ang_open_deg": round(math.degrees(ang_open), 2),
+        "scale": round(scale, 3),
+        "delta_deg": round(math.degrees(delta_rad), 2),
+        "tuck_px": round(float(tuck_px), 1),
+        "thumb_inward_verified": bool(thumb_inward),
+    }
+    return warped, meta
+
+
+def _split_single_arm_canvas(
+    arm_rgba: np.ndarray,
+    raised_rgba: np.ndarray | None,
+    shoulder_px: tuple[float, float],
+    is_left: bool,
+    skin_stats: dict,
+    min_elbow_ratio: float | None = None,
+) -> dict:
+    """
+    Universal character-agnostic 3-segment arm splitter on a full W x H canvas:
+    Splits arm_rgba into arm_upper + arm_forearm + hand (+ optional hand_open from raised_rgba).
+    """
+    H, W = arm_rgba.shape[:2]
+    sx, sy = shoulder_px
+    fg = arm_rgba[:, :, 3] > 24
+    ys_fg, xs_fg = np.where(fg)
+    if len(xs_fg) < 100:
+        raise RuntimeError("Arm sprite has too few foreground pixels to split.")
+
+    # 1. Distal fingertip F & primary arm axis
+    gx = xs_fg.astype(np.float32)
+    gy = ys_fg.astype(np.float32)
+    dists = np.hypot(gx - sx, gy - sy)
+    fi = int(np.argmax(dists))
+    fx, fy, L = float(gx[fi]), float(gy[fi]), float(dists[fi])
+    ux, uy = (fx - sx) / L, (fy - sy) / L
+    px, py = -uy, ux
+
+    t_fg = (gx - sx) * ux + (gy - sy) * uy
+    s_fg = (gx - sx) * px + (gy - sy) * py
+
+    skin_strict_map = _compute_skin_mask(arm_rgba, skin_stats, relaxed=False)
+    skin_fg = skin_strict_map[ys_fg, xs_fg]
+
+    # 2. Sample cross-sections along t in [0, L] at 2px step, tracking main sleeve cylinder
+    t_grid = np.arange(0.0, L + 1.0, 2.0, dtype=np.float32)
+    n_t = len(t_grid)
+    s_center = np.full(n_t, np.nan, dtype=np.float32)
+    s_min_arr = np.full(n_t, np.nan, dtype=np.float32)
+    s_max_arr = np.full(n_t, np.nan, dtype=np.float32)
+    half_width = np.full(n_t, np.nan, dtype=np.float32)
+    n_runs_arr = np.zeros(n_t, dtype=np.int32)
+    skin_frac = np.zeros(n_t, dtype=np.float32)
+
+    prev_sc = None
+    for i, tc in enumerate(t_grid):
+        sel = np.abs(t_fg - tc) <= 2.5
+        if int(sel.sum()) < 6:
+            continue
+        sv = s_fg[sel]
+        skv = skin_fg[sel]
+        order = np.argsort(sv)
+        sv = sv[order]
+        skv = skv[order]
+        gaps = np.where(np.diff(sv) > 4.5)[0]
+        starts = np.r_[0, gaps + 1]
+        ends = np.r_[gaps + 1, len(sv)]
+
+        # Collect meaningful runs (>= 8 pixels)
+        runs = []
+        for a, b in zip(starts, ends):
+            cnt = int(b - a)
+            if cnt >= 8:
+                r_sv = sv[a:b]
+                runs.append((cnt, float(np.median(r_sv)), float(r_sv[0]), float(r_sv[-1]), float(skv[a:b].mean())))
+        if not runs:
+            runs = [(len(sv), float(np.median(sv)), float(sv[0]), float(sv[-1]), float(skv.mean()))]
+
+        n_runs_arr[i] = len(runs)
+        if prev_sc is None:
+            chosen = max(runs, key=lambda r: r[0])
+        else:
+            max_cnt = max(r[0] for r in runs)
+            major_runs = [r for r in runs if r[0] >= max_cnt * 0.45]
+            chosen = min(major_runs, key=lambda r: abs(r[1] - prev_sc))
+
+        prev_sc = chosen[1]
+        s_center[i] = chosen[1]
+        s_min_arr[i] = chosen[2]
+        s_max_arr[i] = chosen[3]
+        half_width[i] = 0.5 * (chosen[3] - chosen[2])
+        skin_frac[i] = chosen[4]
+
+    # Interpolate any missing slices cleanly
+    valid_idx = np.where(~np.isnan(s_center))[0]
+    s_center = np.interp(np.arange(n_t), valid_idx, s_center[valid_idx])
+    s_min_arr = np.interp(np.arange(n_t), valid_idx, s_min_arr[valid_idx])
+    s_max_arr = np.interp(np.arange(n_t), valid_idx, s_max_arr[valid_idx])
+    half_width = np.interp(np.arange(n_t), valid_idx, half_width[valid_idx])
+
+    # 3. Universal Wrist Detection (t_wrist in [0.68L, 0.88L])
+    i_lo = int(np.searchsorted(t_grid, 0.68 * L))
+    i_hi = min(n_t - 3, int(np.searchsorted(t_grid, 0.88 * L)))
+    i_pre_lo = int(np.searchsorted(t_grid, 0.58 * L))
+
+    t_wrist = None
+    is_cuffed = False
+    for i in range(max(i_lo, 3), i_hi):
+        pre_window = skin_frac[max(i_pre_lo, i - 10):max(i_pre_lo + 1, i - 2)]
+        pre_low = (len(pre_window) > 0) and (float(np.median(pre_window)) < 0.22)
+        if pre_low and skin_frac[i] >= 0.45 and skin_frac[i + 1] >= 0.45 and skin_frac[i + 2] >= 0.42:
+            w_hi = min(i_hi, i + 3)
+            best_i = i
+            for j in range(i, w_hi):
+                if skin_frac[j] >= 0.48 and half_width[j] < half_width[best_i] - 1.5:
+                    best_i = j
+            t_wrist = float(t_grid[best_i])
+            is_cuffed = True
+            break
+
+    if t_wrist is None:
+        f_lo = int(np.searchsorted(t_grid, 0.72 * L))
+        f_hi = min(n_t - 1, int(np.searchsorted(t_grid, 0.86 * L)))
+        best_i = f_lo + int(np.argmin(half_width[f_lo:f_hi + 1]))
+        t_wrist = float(t_grid[best_i])
+        is_cuffed = False
+
+    # Compute exact anatomical wrist center W_pt & wrist_half_w
+    if is_cuffed:
+        w_sel = (t_fg >= t_wrist - 1.0) & (t_fg <= t_wrist + 12.0) & skin_fg
+        if int(w_sel.sum()) >= 12:
+            s_w_vals = s_fg[w_sel]
+            s_wrist = float(np.median(s_w_vals))
+            wrist_half_w = float(0.5 * (np.percentile(s_w_vals, 96) - np.percentile(s_w_vals, 4)))
+        else:
+            iw = int(np.clip(round(t_wrist / 2.0), 0, n_t - 1))
+            s_wrist = float(s_center[iw])
+            wrist_half_w = float(half_width[iw])
+    else:
+        iw = int(np.clip(round(t_wrist / 2.0), 0, n_t - 1))
+        s_wrist = float(s_center[iw])
+        wrist_half_w = float(half_width[iw])
+
+    wrist_half_w = float(np.clip(wrist_half_w, 10.0, 0.14 * t_wrist))
+    W_pt = (sx + ux * t_wrist + px * s_wrist, sy + uy * t_wrist + py * s_wrist)
+
+    # 4. Universal Elbow Detection (t_elbow, E_pt, R_elbow)
+    t_elbow = 0.515 * t_wrist
+    e_scan_lo = int(np.searchsorted(t_grid, 0.48 * t_wrist))
+    e_scan_hi = min(n_t - 3, int(np.searchsorted(t_grid, 0.62 * t_wrist)))
+    t_detach = None
+    for i in range(e_scan_lo, e_scan_hi):
+        if n_runs_arr[i] >= 2 and n_runs_arr[i + 1] >= 2 and n_runs_arr[i + 2] >= 2:
+            t_detach = float(t_grid[i])
+            break
+
+    if t_detach is not None:
+        t_elbow = float(np.clip(t_detach, 0.515 * t_wrist, 0.595 * t_wrist))
+    else:
+        c_lo = int(np.searchsorted(t_grid, 0.48 * t_wrist))
+        c_hi = min(n_t - 1, int(np.searchsorted(t_grid, 0.53 * t_wrist)))
+        if c_hi > c_lo:
+            local_hw = half_width[c_lo:c_hi + 1]
+            min_idx = c_lo + int(np.argmin(local_hw))
+            if local_hw.max() - local_hw.min() >= 1.5:
+                t_elbow = float(t_grid[min_idx])
+
+    if min_elbow_ratio is not None:
+        t_elbow = max(t_elbow, float(min_elbow_ratio) * t_wrist)
+
+    # Measure sleeve centerline & half-width strictly from the clean main sleeve cylinder
+    # (if a detached strap starts at t_detach, sample immediately distal where runs>=2 so strap is excluded!)
+    if t_detach is not None:
+        e_win = (t_grid >= t_detach + 2.0) & (t_grid <= t_detach + 16.0) & (n_runs_arr >= 2)
+        if not np.any(e_win):
+            e_win = np.abs(t_grid - t_elbow) <= 6.0
+    else:
+        e_win = np.abs(t_grid - t_elbow) <= 6.0
+
+    s_elbow = float(np.median(s_center[e_win])) if np.any(e_win) else float(s_center[int(round(t_elbow / 2.0))])
+    hw_elbow = float(np.median(half_width[e_win])) if np.any(e_win) else float(half_width[int(round(t_elbow / 2.0))])
+    s_main_lo = float(np.median(s_min_arr[e_win])) if np.any(e_win) else (s_elbow - hw_elbow)
+    s_main_hi = float(np.median(s_max_arr[e_win])) if np.any(e_win) else (s_elbow + hw_elbow)
+    R_elbow = float(np.clip(hw_elbow, 0.12 * t_wrist, 0.30 * t_wrist))
+    E_pt = (sx + ux * t_elbow + px * s_elbow, sy + uy * t_elbow + py * s_elbow)
+
+    # Local segment axes
+    dux, duy = E_pt[0] - sx, E_pt[1] - sy
+    upper_axis_angle = math.atan2(duy, dux)
+    dfx, dfy = W_pt[0] - E_pt[0], W_pt[1] - E_pt[1]
+    L_forearm = math.hypot(dfx, dfy)
+    u_ex, u_ey = dfx / max(L_forearm, 1e-4), dfy / max(L_forearm, 1e-4)
+    p_ex, p_ey = -u_ey, u_ex
+    forearm_axis_angle = math.atan2(u_ey, u_ex)
+
+    # 5. Pixel-exact Elbow-frame Coordinates
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    dx_e = xx - E_pt[0]
+    dy_e = yy - E_pt[1]
+    d_E = np.hypot(dx_e, dy_e)
+    t_E = dx_e * u_ex + dy_e * u_ey
+    s_E = dx_e * p_ex + dy_e * p_ey
+    s_orig_map = (xx - sx) * px + (yy - sy) * py
+
+    # 5a. Detect detached upper-arm dangling straps/protrusions below elbow (t_E > 0)
+    upper_strap_mask = np.zeros((H, W), dtype=bool)
+    below_elbow_fg = fg & (t_E > 0.0) & (t_E < L_forearm - 8.0)
+    below_comps = _find_connected_components(below_elbow_fg, min_area=40)
+    strap_side_sign = 0.0
+    if len(below_comps) > 1:
+        main_c = np.zeros((H, W), dtype=bool)
+        main_c[below_comps[0][0], below_comps[0][1]] = True
+        main_core = erode_bool(main_c, 1)
+        for cys, cxs in below_comps[1:]:
+            c_ts = t_E[cys, cxs]
+            if float(c_ts.min()) <= 24.0 and float(c_ts.max()) < L_forearm - 12.0:
+                upper_strap_mask[cys, cxs] = True
+        if np.any(upper_strap_mask):
+            strap_side_sign = 1.0 if float(np.median(s_E[upper_strap_mask])) >= 0.0 else -1.0
+            upper_strap_mask |= dilate_bool(upper_strap_mask, 1) & (arm_rgba[:, :, 3] > 6) & (t_E > 0.0) & (~main_core)
+
+    # 5b. Separate wrist cuff vs hand_X (keeps entire diagonal cuff / white lace / crisp cuff
+    #     bottom outline on arm_forearm while capturing 100% of shaded wrist skin on hand_X
+    #     via self-calibrated bright distal hand palette!)
+    cuff_tuck_px = 4.0
+    if is_cuffed:
+        rgb_f = arm_rgba[:, :, :3].astype(np.float32)
+        ycc_map = _rgb_to_ycbcr(rgb_f)
+        lum = ycc_map[:, :, 0]
+        warm_map = ycc_map[:, :, 2] - ycc_map[:, :, 1]
+        gb_diff = rgb_f[:, :, 1] - rgb_f[:, :, 2]
+
+        # Calibrate hand skin strictly from bright distal hand/palm pixels (lum > 150, excluding dark outlines!)
+        hand_samp = fg & (t_E >= L_forearm + 12.0) & (lum > 150.0)
+        if int(hand_samp.sum()) >= 30:
+            h_ycc = ycc_map[hand_samp]
+            h_gb = gb_diff[hand_samp]
+            h_warm = warm_map[hand_samp]
+            hand_cb_hi = min(126.0, float(np.percentile(h_ycc[:, 1], 96)) + 2.0)
+            hand_cr_lo = max(130.0, float(np.percentile(h_ycc[:, 2], 4)) - 2.0)
+            hand_gb_lo = float(np.clip(float(np.percentile(h_gb, 5)) - 2.0, -3.0, 2.5))
+            hand_warm_lo = max(6.0, float(np.percentile(h_warm, 5)) - 3.5)
+        else:
+            hand_cb_hi = min(126.0, float(skin_stats["skin_ycc"][1]) + 6.0)
+            hand_cr_lo = max(130.0, float(skin_stats["skin_ycc"][2]) - 4.0)
+            hand_gb_lo = -2.0
+            hand_warm_lo = max(6.0, float(skin_stats["warm_min"]) - 2.0)
+
+        # Warm shaded skin in wrist-to-hand zone (extends up to L_forearm - 26px to release skin
+        # inside scalloped/diagonal lace cuffs while strictly rejecting pink cuffs, white lace, and dark outlines!)
+        shaded_hand_skin = (
+            fg &
+            (t_E >= L_forearm - 26.0) &
+            (lum > 125.0) &
+            (ycc_map[:, :, 1] <= hand_cb_hi) &
+            (ycc_map[:, :, 2] >= hand_cr_lo) &
+            (warm_map >= hand_warm_lo) &
+            (gb_diff >= hand_gb_lo)
+        )
+        # Filter skin_strict_map near the cuff boundary by the same warm/G-B guard so pink cuff highlights never leak!
+        strict_filtered = skin_strict_map & (
+            (t_E > L_forearm + 8.0) |
+            ((lum > 130.0) & (gb_diff >= hand_gb_lo) & (warm_map >= hand_warm_lo))
+        )
+        hand_skin_cands = (strict_filtered | shaded_hand_skin) & (t_E >= L_forearm - 26.0)
+        hs_comps = _find_connected_components(hand_skin_cands, min_area=60)
+        hand_seed = np.zeros((H, W), dtype=bool)
+        if hs_comps:
+            # Choose the main component connected to the distal hand (t_E.max() >= L_forearm + 12)
+            distal_comps = [c for c in hs_comps if float(t_E[c[0], c[1]].max()) >= L_forearm + 12.0]
+            chosen_hs = distal_comps[0] if distal_comps else hs_comps[0]
+            hand_seed[chosen_hs[0], chosen_hs[1]] = True
+        else:
+            hand_seed = fg & (t_E >= L_forearm)
+
+        # Build cuff_core from non-hand foreground WITHOUT blocking the cuff's own bottom dark outline!
+        # Eroding by 1px naturally breaks thin 1-2px dark finger/hand side outlines while keeping the solid cuff intact.
+        non_hand_upper = fg & (t_E <= L_forearm + 22.0) & (~hand_seed) & (~upper_strap_mask)
+        non_hand_eroded = erode_bool(non_hand_upper, 1)
+        nh_comps = _find_connected_components(non_hand_eroded, min_area=30)
+        cuff_core = np.zeros((H, W), dtype=bool)
+        for cys, cxs in nh_comps:
+            if float(t_E[cys, cxs].min()) < L_forearm - 12.0:
+                cuff_core[cys, cxs] = True
+        # Expand back 2px (strictly excluding hand_seed!) to retain 100% of crisp cuff bottom outline & delicate lace tips
+        cuff_mask = (
+            (cuff_core | (dilate_bool(cuff_core, 2) & fg & (~hand_seed) & (t_E <= L_forearm + 22.0))) &
+            (~upper_strap_mask)
+        )
+        cuff_mask &= ~hand_seed
+
+        # Hand = foreground distal to cuff (excluding cuff_mask), keep largest component + 1px AA fringe
+        hand_cand = (fg & (~cuff_mask) & (t_E >= L_forearm - 28.0)) | hand_seed
+        h_comps = _find_connected_components(hand_cand, min_area=60)
+        hand_orig_mask = np.zeros((H, W), dtype=bool)
+        if h_comps:
+            hand_orig_mask[h_comps[0][0], h_comps[0][1]] = True
+            hand_orig_mask |= dilate_bool(hand_orig_mask, 1) & (arm_rgba[:, :, 3] > 6) & (~cuff_mask)
+        else:
+            hand_orig_mask = fg & (t_E >= L_forearm - 1.0)
+
+        forearm_distal_mask = (
+            (t_E >= 0.0) &
+            (~upper_strap_mask) &
+            (cuff_mask | ((t_E <= L_forearm - 26.0) & (~hand_seed)))
+        )
+        forearm_wrist_feather = np.ones((H, W), dtype=np.float32)
+
+        # Re-calibrate anatomical wrist pivot W_pt, wrist_half_w, and cuff tuck depth from the
+        # true segmented hand_orig_mask & cuff_mask (captures full width including lace-shaded skin!)
+        wrist_seam = hand_orig_mask & dilate_bool(cuff_mask, 4)
+        if int(wrist_seam.sum()) >= 10:
+            ws_t = t_E[wrist_seam]
+            ws_s = s_E[wrist_seam]
+            t_seam_med = float(np.median(ws_t))
+            # Measure full wrist width in a clean band just distal to the seam median
+            w_band = hand_orig_mask & (t_E >= t_seam_med) & (t_E <= t_seam_med + 12.0)
+            if int(w_band.sum()) >= 20:
+                wb_s = s_E[w_band]
+                s_seam_mid = 0.5 * (float(np.percentile(wb_s, 4)) + float(np.percentile(wb_s, 96)))
+                true_hw = 0.5 * (float(np.percentile(wb_s, 96)) - float(np.percentile(wb_s, 4)))
+            else:
+                s_seam_mid = 0.5 * (float(np.percentile(ws_s, 5)) + float(np.percentile(ws_s, 95)))
+                true_hw = 0.5 * (float(np.percentile(ws_s, 95)) - float(np.percentile(ws_s, 5)))
+            wrist_half_w = float(np.clip(true_hw, 12.0, 0.14 * t_wrist))
+            W_pt = (
+                E_pt[0] + u_ex * t_seam_med + p_ex * s_seam_mid,
+                E_pt[1] + u_ey * t_seam_med + p_ey * s_seam_mid,
+            )
+            dfx, dfy = W_pt[0] - E_pt[0], W_pt[1] - E_pt[1]
+            L_forearm = math.hypot(dfx, dfy)
+            u_ex, u_ey = dfx / max(L_forearm, 1e-4), dfy / max(L_forearm, 1e-4)
+            p_ex, p_ey = -u_ey, u_ex
+            forearm_axis_angle = math.atan2(u_ey, u_ex)
+            # Cuff concavity / slant depth -> tuck open hand smoothly behind cuff edge
+            seam_spread = float(np.percentile(ws_t, 92) - np.percentile(ws_t, 8))
+            cuff_tuck_px = float(np.clip(3.5 + 0.35 * seam_spread, 4.0, 7.5))
+    else:
+        hand_orig_mask = (arm_rgba[:, :, 3] > 6) & (t_E >= L_forearm - 2.0)
+        forearm_distal_mask = (t_E >= 0.0) & (t_E <= L_forearm + 2.0) & (~upper_strap_mask)
+        forearm_wrist_feather = np.where(
+            t_E > L_forearm - 2.0,
+            _smoothstep(L_forearm + 2.0, L_forearm - 2.0, t_E),
+            1.0,
+        ).astype(np.float32)
+
+    orig_a = arm_rgba[:, :, 3].astype(np.float32)
+
+    # 5c. Build arm_X_upper (t_E <= 0 + upper_strap_mask + tangent circular cap on t_E > 0)
+    upper_w = np.zeros((H, W), dtype=np.float32)
+    upper_w[t_E <= 0.0] = 1.0
+    upper_w[upper_strap_mask] = 1.0
+    cap_zone = (t_E > 0.0) & (~upper_strap_mask) & (~hand_orig_mask) & (d_E <= R_elbow * 1.02)
+    cap_w = _smoothstep(R_elbow * 1.02, R_elbow * 0.86, d_E)
+    upper_w[cap_zone] = np.maximum(upper_w[cap_zone], cap_w[cap_zone])
+
+    arm_upper = arm_rgba.copy()
+    arm_upper[:, :, 3] = np.clip(np.round(orig_a * upper_w), 0, 255).astype(np.uint8)
+    arm_upper[arm_upper[:, :, 3] < 4] = 0
+
+    # 5d. Build arm_X_forearm (forearm_distal_mask + smooth C1-continuous feathered elbow dome on t_E < 0)
+    # Keep dome depth compact (<=28px) and clipped strictly to the main sleeve cylinder so upper-arm
+    # pockets/straps never ghost onto the rotating forearm!
+    dome_r_s = R_elbow * 0.98
+    dome_r_t = min(R_elbow * 0.56, 28.0)
+    r_norm = np.hypot(t_E / max(dome_r_t, 8.0), s_E / max(dome_r_s, 8.0))
+
+    forearm_w = np.zeros((H, W), dtype=np.float32)
+    forearm_w[forearm_distal_mask] = forearm_wrist_feather[forearm_distal_mask]
+
+    in_main_cyl = (s_orig_map >= s_main_lo - 2.0) & (s_orig_map <= s_main_hi + 2.0)
+    dome_zone = (t_E < 0.0) & (~upper_strap_mask) & (r_norm <= 1.0) & (np.abs(s_E) <= R_elbow * 1.02) & in_main_cyl
+    if strap_side_sign != 0.0:
+        # On the outer strap side above t_E = 0, exclude any pixel protruding past the sleeve edge
+        dome_zone &= (s_E * strap_side_sign) <= (R_elbow * 0.88)
+
+    arc_px = (1.0 - r_norm) * dome_r_t
+    w_arc = _smoothstep(0.0, min(14.0, dome_r_t * 0.55), arc_px)
+    t_prox = _smoothstep(0.0, 5.0, -t_E)
+    w_dome = 1.0 - t_prox * (1.0 - w_arc)
+    forearm_w[dome_zone] = np.maximum(forearm_w[dome_zone], w_dome[dome_zone])
+
+    arm_forearm = arm_rgba.copy()
+    arm_forearm[:, :, 3] = np.clip(np.round(orig_a * forearm_w), 0, 255).astype(np.uint8)
+    arm_forearm[arm_forearm[:, :, 3] < 4] = 0
+
+    # 5e. Build hand_X (original relaxed hand + seamless proximal wrist-stem tab clipped inside cuff)
+    hand_orig = mask_region(arm_rgba, hand_orig_mask)
+    hand_orig = _add_wrist_stem_tab(
+        hand_orig,
+        W_pt,
+        (u_ex, u_ey),
+        (p_ex, p_ey),
+        wrist_half_w,
+        skin_stats,
+        cuff_clip_mask=fg,
+        tab_len=20.0,
+    )
+
+    # 5f. Optional hand_X_open extracted from raised_rgba
+    hand_open = None
+    open_meta = {}
+    if raised_rgba is not None and has_content(raised_rgba, 200):
+        hand_open, open_meta = _extract_open_hand_from_raised(
+            raised_rgba=raised_rgba,
+            is_left=is_left,
+            wrist_pt=W_pt,
+            forearm_axis_angle=forearm_axis_angle,
+            wrist_half_w=wrist_half_w,
+            skin_stats=skin_stats,
+            out_w=W,
+            out_h=H,
+            tuck_px=cuff_tuck_px,
+        )
+
+    joint_meta = {
+        "shoulder": [float(sx) / float(W), float(sy) / float(H)],
+        "elbow": [float(E_pt[0]) / float(W), float(E_pt[1]) / float(H)],
+        "wrist": [float(W_pt[0]) / float(W), float(W_pt[1]) / float(H)],
+        "upperAxisAngle": float(upper_axis_angle),
+        "forearmAxisAngle": float(forearm_axis_angle),
+        "elbowRadiusPx": round(float(R_elbow), 2),
+        "wristWidthPx": round(float(2.0 * wrist_half_w), 2),
+    }
+    diagnostics = {
+        "L": round(L, 1),
+        "t_elbow": round(t_elbow, 1),
+        "t_wrist": round(t_wrist, 1),
+        "elbow_ratio": round(t_elbow / max(t_wrist, 1.0), 4),
+        "is_cuffed": is_cuffed,
+        "has_upper_strap": bool(np.any(upper_strap_mask)),
+        "strap_px": int(upper_strap_mask.sum()),
+        "E_px": (round(E_pt[0], 1), round(E_pt[1], 1)),
+        "W_px": (round(W_pt[0], 1), round(W_pt[1], 1)),
+        "open_hand": open_meta,
+    }
+
+    return {
+        "upper": arm_upper,
+        "forearm": arm_forearm,
+        "hand": hand_orig,
+        "hand_open": hand_open,
+        "joint": joint_meta,
+        "diagnostics": diagnostics,
+    }
+
+
+def _rot2d(x: float, y: float, px: float, py: float, rad: float) -> tuple[float, float]:
+    dx, dy = x - px, y - py
+    c, s = math.cos(rad), math.sin(rad)
+    return px + dx * c - dy * s, py + dx * s + dy * c
+
+
+def _load_part_canvas(parts_dir: Path, pid: str, bounds: dict, W: int, H: int) -> np.ndarray | None:
+    p_file = parts_dir / f"{pid}.png"
+    if not p_file.exists():
+        return None
+    canvas = np.zeros((H, W, 4), dtype=np.uint8)
+    im = np.array(Image.open(p_file).convert("RGBA"))
+    bx, by = int(bounds["x"]), int(bounds["y"])
+    ih, iw = im.shape[:2]
+    y1, x1 = min(H, by + ih), min(W, bx + iw)
+    if y1 > by and x1 > bx:
+        canvas[by:y1, bx:x1] = im[:y1 - by, :x1 - bx]
+    return canvas
+
+
+def render_arm_joints_verify(model_dir: Path, manifest: dict, verify_out: Path):
+    """
+    Render a 4-panel verification strip for 3-segment articulated arms:
+      Panel 1: Reconstructed Rest Pose (0 deg shoulder, 0 deg elbow) vs Original arm_R/arm_L diff metrics
+      Panel 2: Mid-Raise (+25 deg shoulder, +50 deg elbow, hand_R/L starting wrist twist)
+      Panel 3: Wave Peak (+38 deg shoulder, +102 deg elbow, hand_R_open/hand_L_open palm forward)
+      Panel 4: Separated Exploded Parts (arm_R_upper, arm_R_forearm, hand_R, hand_R_open) with S/E/W dots
+    """
+    W, H = int(manifest["canvasWidth"]), int(manifest["canvasHeight"])
+    parts_dir = model_dir / "parts"
+    parts = sorted(manifest["parts"], key=lambda p: p["zIndex"])
+    p_by_id = {p["id"]: p for p in parts}
+    arm_joints = manifest.get("armJoints", {})
+
+    skip_common = {
+        "eye_R_closed", "eye_L_closed", "eye_R_starry", "eye_L_starry",
+        "mouth_cavity", "mouth_tongue", "mouth_teeth", "mouth_lip_open", "mouth_pout",
+    }
+    arm_ids = {
+        "arm_R_upper", "arm_R_forearm", "hand_R", "hand_R_open",
+        "arm_L_upper", "arm_L_forearm", "hand_L", "hand_L_open",
+    }
+
+    # Pre-load full-canvas RGBA arrays for all arm parts
+    arm_canvases = {}
+    for pid in arm_ids:
+        if pid in p_by_id:
+            arr = _load_part_canvas(parts_dir, pid, p_by_id[pid]["bounds"], W, H)
+            if arr is not None:
+                arm_canvases[pid] = arr
+
+    def render_fk_pose(sh_deg: float, elb_deg: float, wrist_deg: float, use_open_hand: bool) -> Image.Image:
+        canvas = Image.new("RGBA", (W, H), (22, 26, 38, 255))
+        # Render non-arm layers in zIndex order, substituting FK-transformed arm segments at their z-positions
+        for p in parts:
+            pid = p["id"]
+            if pid in skip_common:
+                continue
+            if pid in arm_ids:
+                side = "R" if "_R" in pid else "L"
+                if side not in arm_joints:
+                    continue
+                is_open = pid.endswith("_open")
+                is_relaxed_hand = pid in ("hand_R", "hand_L")
+                has_open = f"hand_{side}_open" in arm_canvases
+                if is_open and not use_open_hand:
+                    continue
+                if is_relaxed_hand and use_open_hand and has_open:
+                    continue
+                src = arm_canvases.get(pid)
+                if src is None:
+                    continue
+
+                j = arm_joints[side]
+                sgn = -1.0 if side == "L" else 1.0
+                th_sh = math.radians(sh_deg * sgn)
+                th_elb = math.radians(elb_deg * sgn)
+                th_wr = math.radians(wrist_deg * sgn)
+
+                S = (j["shoulder"][0] * W, j["shoulder"][1] * H)
+                E = (j["elbow"][0] * W, j["elbow"][1] * H)
+                Wpt = (j["wrist"][0] * W, j["wrist"][1] * H)
+                E_live = _rot2d(E[0], E[1], S[0], S[1], th_sh)
+                W_rel = _rot2d(Wpt[0] - E[0], Wpt[1] - E[1], 0.0, 0.0, th_sh + th_elb)
+                W_live = (E_live[0] + W_rel[0], E_live[1] + W_rel[1])
+
+                if pid.endswith("_upper"):
+                    warped = _affine_warp_rgba(src, W, H, S, S, 1.0, th_sh) if abs(th_sh) > 1e-5 else src
+                elif pid.endswith("_forearm"):
+                    warped = _affine_warp_rgba(src, W, H, E, E_live, 1.0, th_sh + th_elb) if abs(th_sh + th_elb) > 1e-5 else src
+                else:
+                    tot = th_sh + th_elb + th_wr
+                    warped = _affine_warp_rgba(src, W, H, Wpt, W_live, 1.0, tot) if (abs(tot) > 1e-5 or abs(W_live[0] - Wpt[0]) > 0.1) else src
+                canvas.alpha_composite(Image.fromarray(warped, "RGBA"), (0, 0))
+            else:
+                part_path = parts_dir / f"{pid}.png"
+                if not part_path.exists():
+                    continue
+                im = Image.open(part_path).convert("RGBA")
+                canvas.alpha_composite(im, (int(p["bounds"]["x"]), int(p["bounds"]["y"])))
+        return canvas
+
+    # Compute exact rest-pose reconstruction accuracy vs original arm_R.png
+    rest_mae = None
+    if "R" in arm_joints and "sourceBounds" in arm_joints["R"]:
+        orig_R = _load_part_canvas(parts_dir, "arm_R", arm_joints["R"]["sourceBounds"], W, H)
+        if orig_R is not None and "arm_R_upper" in arm_canvases and "arm_R_forearm" in arm_canvases and "hand_R" in arm_canvases:
+            rec = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            rec.alpha_composite(Image.fromarray(arm_canvases["arm_R_upper"], "RGBA"), (0, 0))
+            rec.alpha_composite(Image.fromarray(arm_canvases["hand_R"], "RGBA"), (0, 0))
+            rec.alpha_composite(Image.fromarray(arm_canvases["arm_R_forearm"], "RGBA"), (0, 0))
+            rec_arr = np.array(rec, dtype=np.float32)
+            orig_arr = orig_R.astype(np.float32)
+            # Compare inside original opaque arm region
+            m_orig = orig_arr[:, :, 3] > 200
+            if np.any(m_orig):
+                rest_mae = float(np.abs(rec_arr[m_orig, :3] - orig_arr[m_orig, :3]).mean())
+
+    p1 = render_fk_pose(0.0, 0.0, 0.0, use_open_hand=False)
+    p2 = render_fk_pose(25.0, 50.0, 12.0, use_open_hand=False)
+    p3 = render_fk_pose(38.0, 102.0, 0.0, use_open_hand=True)
+
+    # Panel 4: Exploded view of R parts (upper, forearm, hand_R, hand_R_open) with S/E/W joint dots
+    p4 = Image.new("RGBA", (W, H), (22, 26, 38, 255))
+    dr4 = ImageDraw.Draw(p4)
+    if "R" in arm_joints:
+        jR = arm_joints["R"]
+        S = (jR["shoulder"][0] * W, jR["shoulder"][1] * H)
+        E = (jR["elbow"][0] * W, jR["elbow"][1] * H)
+        Wpt = (jR["wrist"][0] * W, jR["wrist"][1] * H)
+
+        def draw_dot(pt, col, label):
+            x, y = int(round(pt[0])), int(round(pt[1]))
+            dr4.ellipse([x - 7, y - 7, x + 7, y + 7], fill=col, outline=(255, 255, 255, 255), width=2)
+            dr4.text((x + 10, y - 7), label, fill=col)
+
+        # Layout 4 separated parts cleanly across the W x H panel
+        placements = [
+            ("arm_R_upper", 40, -140, [(S, (255, 70, 70, 255), "S"), (E, (70, 255, 110, 255), "E")]),
+            ("arm_R_forearm", 340, -140, [(E, (70, 255, 110, 255), "E"), (Wpt, (80, 170, 255, 255), "W")]),
+            ("hand_R", 120, 200, [(Wpt, (80, 170, 255, 255), "W (relaxed)")]),
+            ("hand_R_open", 430, 200, [(Wpt, (80, 170, 255, 255), "W (open)")]),
+        ]
+        for pid, off_x, off_y, dots in placements:
+            if pid not in p_by_id:
+                continue
+            part_path = parts_dir / f"{pid}.png"
+            if not part_path.exists():
+                continue
+            im = Image.open(part_path).convert("RGBA")
+            b = p_by_id[pid]["bounds"]
+            px_dst = b["x"] + off_x
+            py_dst = b["y"] + off_y
+            # Clamp inside panel while keeping dot offsets consistent
+            dx_adj = max(12, min(W - b["w"] - 12, px_dst)) - b["x"]
+            dy_adj = max(56, min(H - b["h"] - 24, py_dst)) - b["y"]
+            p4.alpha_composite(im, (b["x"] + dx_adj, b["y"] + dy_adj))
+            dr4.rectangle(
+                [b["x"] + dx_adj, b["y"] + dy_adj, b["x"] + dx_adj + b["w"], b["y"] + dy_adj + b["h"]],
+                outline=(100, 140, 190, 180),
+                width=1,
+            )
+            dr4.text((b["x"] + dx_adj + 4, b["y"] + dy_adj - 16), pid, fill=(210, 235, 255, 255))
+            for pt, col, lbl in dots:
+                draw_dot((pt[0] + dx_adj, pt[1] + dy_adj), col, lbl)
+
+    comp = Image.new("RGB", (W * 4, H), (16, 20, 30))
+    comp.paste(p1.convert("RGB"), (0, 0))
+    comp.paste(p2.convert("RGB"), (W, 0))
+    comp.paste(p3.convert("RGB"), (W * 2, 0))
+    comp.paste(p4.convert("RGB"), (W * 3, 0))
+
+    draw = ImageDraw.Draw(comp)
+    mae_txt = f" (MAE={rest_mae:.2f})" if rest_mae is not None else ""
+    labels = [
+        (0, f"1. Rest Pose 0/0 deg{mae_txt}"),
+        (W, "2. Mid-Raise +25sh / +50elb"),
+        (W * 2, "3. Wave Peak +38sh / +102elb (hand_open)"),
+        (W * 3, "4. Exploded Parts (R=S, G=E, B=W)"),
+    ]
+    for ox, text in labels:
+        draw.rectangle([ox + 12, 12, ox + 430, 44], fill=(10, 14, 24))
+        draw.text((ox + 20, 22), text, fill=(140, 245, 220))
+
+    verify_out.parent.mkdir(parents=True, exist_ok=True)
+    comp.save(verify_out)
+    print(f"[ArmJoints] Saved 4-panel verification strip -> {verify_out}")
+
+
+def split_arm_into_joints(
+    model_dir: Path,
+    verify_out: Path | None = None,
+    raw_arms_raised_path: Path | None = None,
+) -> dict:
+    """
+    Universal 3-segment Live2D articulated arm splitter:
+    Splits parts/arm_R.png and parts/arm_L.png into:
+      arm_X_upper + arm_X_forearm + hand_X (+ optional wrist-only hand_X_open from arm_X_raised.png)
+    Idempotent: preserves original parts/arm_R.png & parts/arm_L.png on disk and stores sourceBounds
+    in rig.json['armJoints'] so re-running produces identical results.
+    """
+    rig_path = model_dir / "rig.json"
+    if not rig_path.exists():
+        raise FileNotFoundError(f"Missing {rig_path}")
+    manifest = json.loads(rig_path.read_text(encoding="utf-8"))
+    W = int(manifest["canvasWidth"])
+    H = int(manifest["canvasHeight"])
+    parts_dir = model_dir / "parts"
+    parts = manifest["parts"]
+    existing_joints = manifest.get("armJoints", {})
+
+    # Calibrate character skin RGB/YCbCr automatically from face_base.png
+    face_path = parts_dir / "face_base.png"
+    face_rgba = np.array(Image.open(face_path).convert("RGBA")) if face_path.exists() else None
+    skin_stats = _calibrate_skin_from_face(face_rgba)
+    print(
+        f"[ArmJoints] {model_dir.name}: calibrated face skin RGB={skin_stats['skin_rgb'].round(1).tolist()}, "
+        f"warm_min={skin_stats['warm_min']:.1f}"
+    )
+
+    # Determine srcPrefix from existing parts
+    sample_part = next((p for p in parts if "src" in p), None)
+    src_prefix = sample_part["src"].rsplit("/", 1)[0] if (sample_part and "/" in sample_part["src"]) else "./parts"
+
+    # Optionally matte raw_arms_raised.png if provided and arm_X_raised.png isn't already saved
+    raw_raised_R = raw_raised_L = None
+    if raw_arms_raised_path is not None and raw_arms_raised_path.exists():
+        mid_x = int(round(manifest.get("headPivot", [0.5, 0.25])[0] * W))
+        rgba_hi = matte_magenta(raw_arms_raised_path, target_size=None, m_low=26.0, m_high=155.0, edge_radius=5)
+        rgba_lo = downsample_to(rgba_hi, W, H)
+        raw_raised_R, raw_raised_L = split_lr(rgba_lo, mid_x)
+
+    arm_joints_out = {}
+    new_arm_parts = []
+
+    # First pass: split both sides independently; if one side shifted elbow due to an asymmetrical
+    # detached upper-arm strap, harmonize the opposite side to the same anatomical elbow ratio for L/R symmetry!
+    side_inputs = []
+    side_results = {}
+    for side, is_left, label_en, label_zh in [
+        ("R", False, "Right", "右"),
+        ("L", True, "Left", "左"),
+    ]:
+        arm_id = f"arm_{side}"
+        raised_id = f"arm_{side}_raised"
+        arm_entry = next((p for p in parts if p["id"] == arm_id), None)
+        raised_entry = next((p for p in parts if p["id"] == raised_id), None)
+        prev_j = existing_joints.get(side, {})
+
+        if arm_entry is not None:
+            shoulder_norm = list(arm_entry["pivot"])
+            src_bounds = dict(arm_entry["bounds"])
+        elif "shoulder" in prev_j and "sourceBounds" in prev_j:
+            shoulder_norm = list(prev_j["shoulder"])
+            src_bounds = dict(prev_j["sourceBounds"])
+        else:
+            print(f"[ArmJoints] Skipping {side}: missing {arm_id} entry and sourceBounds.")
+            continue
+
+        arm_canvas = _load_part_canvas(parts_dir, arm_id, src_bounds, W, H)
+        if arm_canvas is None:
+            print(f"[ArmJoints] Skipping {side}: missing {parts_dir / (arm_id + '.png')}")
+            continue
+
+        raised_bounds = None
+        raised_canvas = None
+        if raised_entry is not None:
+            raised_bounds = dict(raised_entry["bounds"])
+            raised_canvas = _load_part_canvas(parts_dir, raised_id, raised_bounds, W, H)
+        elif "raisedSourceBounds" in prev_j:
+            raised_bounds = dict(prev_j["raisedSourceBounds"])
+            raised_canvas = _load_part_canvas(parts_dir, raised_id, raised_bounds, W, H)
+        elif (parts_dir / f"{raised_id}.png").exists():
+            raised_canvas = np.array(Image.open(parts_dir / f"{raised_id}.png").convert("RGBA"))
+        elif (raw_raised_L if is_left else raw_raised_R) is not None:
+            raised_canvas = raw_raised_L if is_left else raw_raised_R
+
+        shoulder_px = (shoulder_norm[0] * W, shoulder_norm[1] * H)
+        side_inputs.append((side, is_left, label_en, label_zh, arm_canvas, raised_canvas, shoulder_px, src_bounds, raised_bounds))
+        side_results[side] = _split_single_arm_canvas(
+            arm_rgba=arm_canvas,
+            raised_rgba=raised_canvas,
+            shoulder_px=shoulder_px,
+            is_left=is_left,
+            skin_stats=skin_stats,
+        )
+
+    # Harmonize L/R elbow ratio if one arm shifted downward to clear an asymmetrical upper-arm strap
+    if "R" in side_results and "L" in side_results:
+        r_ratio = side_results["R"]["diagnostics"]["elbow_ratio"]
+        l_ratio = side_results["L"]["diagnostics"]["elbow_ratio"]
+        r_strap = side_results["R"]["diagnostics"]["has_upper_strap"]
+        l_strap = side_results["L"]["diagnostics"]["has_upper_strap"]
+        if (r_strap != l_strap) and abs(r_ratio - l_ratio) > 0.025:
+            target_ratio = max(r_ratio, l_ratio)
+            for side, is_left, label_en, label_zh, arm_canvas, raised_canvas, shoulder_px, src_bounds, raised_bounds in side_inputs:
+                if side_results[side]["diagnostics"]["elbow_ratio"] < target_ratio - 0.01:
+                    side_results[side] = _split_single_arm_canvas(
+                        arm_rgba=arm_canvas,
+                        raised_rgba=raised_canvas,
+                        shoulder_px=shoulder_px,
+                        is_left=is_left,
+                        skin_stats=skin_stats,
+                        min_elbow_ratio=target_ratio,
+                    )
+
+    for side, is_left, label_en, label_zh, arm_canvas, raised_canvas, shoulder_px, src_bounds, raised_bounds in side_inputs:
+        res = side_results[side]
+        joint_info = dict(res["joint"])
+        joint_info["sourceBounds"] = src_bounds
+        if raised_bounds is not None:
+            joint_info["raisedSourceBounds"] = raised_bounds
+        arm_joints_out[side] = joint_info
+
+        diag = res["diagnostics"]
+        print(
+            f"[ArmJoints] {side}: S=({shoulder_px[0]:.1f},{shoulder_px[1]:.1f}), "
+            f"E={diag['E_px']} (t={diag['t_elbow']}, ratio={diag['elbow_ratio']}, R={joint_info['elbowRadiusPx']}), "
+            f"W={diag['W_px']} (t={diag['t_wrist']}, w={joint_info['wristWidthPx']}, cuffed={diag['is_cuffed']}), "
+            f"upper_strap={diag['has_upper_strap']}({diag['strap_px']}px), open={diag['open_hand']}"
+        )
+
+        # Save all 3 (or 4) articulated parts in strict z-order: upper -> hand / hand_open -> forearm
+        segment_specs = [
+            (f"arm_{side}_upper", res["upper"], joint_info["shoulder"], 10, 12, f"{label_en} Upper Arm & Sleeve", f"{label_zh}上臂与袖根"),
+            (f"hand_{side}", res["hand"], joint_info["wrist"], 8, 8, f"{label_en} Relaxed Hand", f"{label_zh}自然垂手"),
+            (f"hand_{side}_open", res["hand_open"], joint_info["wrist"], 8, 8, f"{label_en} Open Waving Hand", f"{label_zh}张开挥手"),
+            (f"arm_{side}_forearm", res["forearm"], joint_info["elbow"], 10, 12, f"{label_en} Forearm & Cuff", f"{label_zh}前臂与袖口"),
+        ]
+        for pid, arr, piv, cols, rows, name_en, name_zh in segment_specs:
+            if arr is None or not has_content(arr, 20):
+                continue
+            info = crop_and_save(arr, parts_dir, pid, W, H, pad=8)
+            if info is None:
+                continue
+            new_arm_parts.append({
+                "id": pid,
+                "name": name_en,
+                "nameZh": name_zh,
+                "group": "body",
+                "zIndex": 0,
+                "pivot": piv,
+                "meshCols": cols,
+                "meshRows": rows,
+                "src": f"{src_prefix}/{pid}.png",
+                "bounds": info["bounds"],
+                "visible": True,
+                "opacity": 1,
+            })
+
+    if not arm_joints_out:
+        raise RuntimeError(f"Failed to split any arms in {model_dir}")
+
+    # Replace old arm_R/arm_L/arm_*_raised (and any prior 3-segment arm parts) at exact original arm z-slot
+    old_arm_ids = {
+        "arm_R", "arm_L", "arm_R_raised", "arm_L_raised",
+        "arm_R_upper", "arm_R_forearm", "hand_R", "hand_R_open",
+        "arm_L_upper", "arm_L_forearm", "hand_L", "hand_L_open",
+    }
+    insert_idx = None
+    filtered_parts = []
+    for p in parts:
+        if p["id"] in old_arm_ids:
+            if insert_idx is None:
+                insert_idx = len(filtered_parts)
+            continue
+        filtered_parts.append(p)
+
+    if insert_idx is None:
+        # Fallback: insert immediately before body_inner
+        insert_idx = next((i for i, p in enumerate(filtered_parts) if p["id"] == "body_inner"), 0)
+
+    updated_parts = filtered_parts[:insert_idx] + new_arm_parts + filtered_parts[insert_idx:]
+    for idx, p in enumerate(updated_parts):
+        p["zIndex"] = idx
+
+    manifest["armJoints"] = arm_joints_out
+    manifest["parts"] = updated_parts
+    with open(rig_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+    print(f"[ArmJoints] Updated {rig_path}: {len(new_arm_parts)} arm joint parts, {len(updated_parts)} total parts")
+
+    if verify_out is not None:
+        render_arm_joints_verify(model_dir, manifest, verify_out)
+
     return manifest
 
 
@@ -1164,6 +2488,21 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
         except Exception as exc:
             print(f"[Rig] Optional arms_raised extraction skipped: {exc}")
 
+    # Universal 3-segment articulated arm joint splitting (arm_X_upper + arm_X_forearm + hand_X + optional hand_X_open)
+    if any(p["id"] in ("arm_R", "arm_L") for p in parts):
+        try:
+            manifest = split_arm_into_joints(
+                model_dir=out_dir,
+                verify_out=(verify_dir / "verify_arm_joints.png") if verify_dir is not None else None,
+                raw_arms_raised_path=arms_raised_path if arms_raised_path.exists() else None,
+            )
+            parts = manifest["parts"]
+            manifest["version"] = f"2.1.0-universal-3seg-{len(parts)}parts"
+            with open(out_dir / "rig.json", "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            print(f"[Rig] Warning: 3-segment arm joint splitting failed (keeping whole arms): {exc}")
+
     if verify_dir is not None:
         verify_dir.mkdir(parents=True, exist_ok=True)
         # Render neutral reassembly vs matted master side-by-side
@@ -1171,7 +2510,7 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
         skip_in_neutral = {
             "eye_R_closed", "eye_L_closed", "eye_R_starry", "eye_L_starry",
             "mouth_cavity", "mouth_tongue", "mouth_teeth", "mouth_lip_open", "mouth_pout",
-            "arm_R_raised", "arm_L_raised",
+            "arm_R_raised", "arm_L_raised", "hand_R_open", "hand_L_open",
         }
         reasm = Image.new("RGBA", (W, H), (22, 26, 38, 255))
         for p in parts:
@@ -1198,15 +2537,26 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
 def main():
     parser = argparse.ArgumentParser(description="Universal Live2D chroma-key matting & auto-landmark splitter")
     parser.add_argument("--add-raised-arms", action="store_true", help="Standalone mode: extract & splice raised arms into existing model rig.json")
-    parser.add_argument("--raw-arms", default=None, help="Path to raw_arms_raised.png (used with --add-raised-arms)")
-    parser.add_argument("--model-dir", default=None, help="Existing model directory containing rig.json & parts/ (used with --add-raised-arms)")
-    parser.add_argument("--verify-out", default=None, help="Optional output PNG path for verify_raised.png (used with --add-raised-arms)")
+    parser.add_argument("--split-arm-joints", action="store_true", help="Standalone mode: split arm_R & arm_L into 3-segment articulated joints (upper + forearm + hand + optional hand_open)")
+    parser.add_argument("--raw-arms", default=None, help="Path to raw_arms_raised.png (used with --add-raised-arms or --split-arm-joints)")
+    parser.add_argument("--model-dir", default=None, help="Existing model directory containing rig.json & parts/ (used with --add-raised-arms or --split-arm-joints)")
+    parser.add_argument("--verify-out", default=None, help="Optional output PNG path for verification sheet")
     parser.add_argument("--raw-dir", default=None, help="Directory with NB3 #FF00FF raw PNG layers")
     parser.add_argument("--out-dir", default=None, help="Output model directory (will create parts/ and rig.json)")
     parser.add_argument("--verify-dir", default=None, help="Optional directory to emit verify_universal.png")
     parser.add_argument("--name", default="Custom NB3 Live2D", help="Display name in rig.json")
     parser.add_argument("--src-prefix", default="./model/parts", help="Relative URL prefix for parts in rig.json")
     args = parser.parse_args()
+
+    if args.split_arm_joints:
+        if not args.model_dir:
+            parser.error("--split-arm-joints requires --model-dir")
+        split_arm_into_joints(
+            model_dir=Path(args.model_dir),
+            verify_out=Path(args.verify_out) if args.verify_out else None,
+            raw_arms_raised_path=Path(args.raw_arms) if args.raw_arms else None,
+        )
+        return
 
     if args.add_raised_arms:
         if not args.raw_arms or not args.model_dir:

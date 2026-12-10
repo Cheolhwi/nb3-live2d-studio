@@ -1,4 +1,4 @@
-import type { Live2DPartMeta, ParamValues, RenderOptions, RigManifest } from '../types/live2d';
+import type { ArmJointRig, Live2DPartMeta, ParamValues, RenderOptions, RigManifest } from '../types/live2d';
 import { evalBezierPath1D, evalCubicWarpDelta } from './bezierWarp';
 
 interface LoadedPart {
@@ -160,6 +160,14 @@ const EXPLODE_VECTORS: Record<string, [number, number]> = {
   arm_L: [175, 10],
   arm_R_raised: [-185, -75],
   arm_L_raised: [185, -75],
+  arm_R_upper: [-125, -15],
+  arm_R_forearm: [-205, 25],
+  hand_R: [-275, 65],
+  hand_R_open: [-300, 115],
+  arm_L_upper: [125, -15],
+  arm_L_forearm: [205, 25],
+  hand_L: [275, 65],
+  hand_L_open: [300, 115],
   body_inner: [0, 35],
   neck_shadow: [0, 35],
   jacket_torso: [0, -25],
@@ -561,6 +569,169 @@ export class Live2DWebGLRenderer {
       }
     }
 
+    // True 3-Joint Articulated Arm FK (arm_X_upper -> arm_X_forearm -> hand_X / hand_X_open)
+    const is3SegArmPart =
+      id === 'arm_R_upper' ||
+      id === 'arm_R_forearm' ||
+      id === 'hand_R' ||
+      id === 'hand_R_open' ||
+      id === 'arm_L_upper' ||
+      id === 'arm_L_forearm' ||
+      id === 'hand_L' ||
+      id === 'hand_L_open';
+
+    interface ArmFKState {
+      isLeft: boolean;
+      sideSign: number;
+      joint: ArmJointRig;
+      shX: number;
+      shY: number;
+      elX: number;
+      elY: number;
+      wrX: number;
+      wrY: number;
+      armParam: number;
+      bendParam: number;
+      shRoll: number;
+      upperTheta: number;
+      upperWorldRot: number;
+      forearmWorldRot: number;
+      handWorldRot: number;
+      liveShX: number;
+      liveShY: number;
+      liveElX: number;
+      liveElY: number;
+      liveWrX: number;
+      liveWrY: number;
+      uUx: number;
+      uUy: number;
+      innerUx: number;
+      innerUy: number;
+      uFx: number;
+      uFy: number;
+      nFx: number;
+      nFy: number;
+      innerFx: number;
+      innerFy: number;
+      cosSpin: number;
+      hasOpenHand: boolean;
+      elbowR: number;
+    }
+
+    let armFK: ArmFKState | null = null;
+    if (is3SegArmPart) {
+      const isLeft = id.includes('_L');
+      const side: 'R' | 'L' = isLeft ? 'L' : 'R';
+      const joint = manifest.armJoints?.[side];
+      if (joint) {
+        const sideSign = isLeft ? -1 : 1;
+        const shX = joint.shoulder[0] * W;
+        const shY = joint.shoulder[1] * H;
+        const elX = joint.elbow[0] * W;
+        const elY = joint.elbow[1] * H;
+        const wrX = joint.wrist[0] * W;
+        const wrY = joint.wrist[1] * H;
+
+        const armParam = Math.max(-1, Math.min(1, (isLeft ? p.ParamArmL : p.ParamArmR) || 0));
+        const bendParam = Math.max(-1, Math.min(1, (isLeft ? p.ParamArmLBend : p.ParamArmRBend) || 0));
+
+        const breathSwing = (breath - 0.5) * 0.042 * sideSign;
+        const camSway = p.ParamCameraSway * 0.032 * (1 - Math.max(0, armParam) * 0.55);
+        const armLift = (armParam >= 0 ? armParam * 1.12 : armParam * 0.45) * sideSign;
+        const upperTheta = breathSwing + camSway + armLift;
+        const elbowTheta = (bendParam >= 0 ? bendParam * 1.98 : bendParam * 0.35) * sideSign;
+
+        const [liveShX, liveShY] = evalBodyPoint(shX, shY, 1.0, true);
+        const shRoll = bzRad * 0.52 * Math.min(1, 0.32 + 0.68 * calcUpperW(shY));
+        const upperWorldRot = shRoll + upperTheta;
+
+        const [elRotX, elRotY] = rotate2D(elX - shX, elY - shY, 0, 0, upperWorldRot);
+        const liveElX = liveShX + elRotX;
+        const liveElY = liveShY + elRotY;
+        const forearmWorldRot = upperWorldRot + elbowTheta;
+
+        const [wrRotX, wrRotY] = rotate2D(wrX - elX, wrY - elY, 0, 0, forearmWorldRot);
+        const liveWrX = liveElX + wrRotX;
+        const liveWrY = liveElY + wrRotY;
+
+        const uUx = Math.cos(joint.upperAxisAngle);
+        const uUy = Math.sin(joint.upperAxisAngle);
+        const innerUx = sideSign * -uUy;
+        const innerUy = sideSign * uUx;
+
+        const uFx = Math.cos(joint.forearmAxisAngle);
+        const uFy = Math.sin(joint.forearmAxisAngle);
+        const nFx = -uFy;
+        const nFy = uFx;
+        const innerFx = sideSign * -uFy;
+        const innerFy = sideSign * uFx;
+
+        // 2.5D Wrist Palm Supination: activates only on genuine lifted + bent gestures (wave/cheer/shock)
+        const highLiftAssist =
+          smoothstep(0.62, 0.80, armParam) * smoothstep(0.38, 0.48, bendParam) * 0.28;
+        const supinDrive =
+          smoothstep(0.42, 0.76, bendParam + highLiftAssist) * smoothstep(0.18, 0.45, armParam);
+        const spinAngle = supinDrive * Math.PI;
+        const cosSpin = Math.cos(spinAngle);
+
+        const openHandPart = this.partMap.get(isLeft ? 'hand_L_open' : 'hand_R_open');
+        const hasOpenHand = Boolean(openHandPart && openHandPart.meta.visible);
+
+        if (id === 'hand_R' || id === 'hand_L') {
+          if (hasOpenHand) {
+            opacity *= smoothstep(-0.02, 0.16, cosSpin);
+          }
+        } else if (id === 'hand_R_open' || id === 'hand_L_open') {
+          opacity *= hasOpenHand ? smoothstep(-0.02, 0.16, -cosSpin) : 0;
+        }
+
+        const handSwing = isLeft ? p.ParamHandLSwing || 0 : p.ParamHandRSwing || 0;
+        const waveExpress = supinDrive * (bendParam - 0.80) * 0.08 * sideSign;
+        const wristLagRad = handSwing * 0.24 * sideSign + waveExpress;
+        const handWorldRot = forearmWorldRot + wristLagRad;
+
+        armFK = {
+          isLeft,
+          sideSign,
+          joint,
+          shX,
+          shY,
+          elX,
+          elY,
+          wrX,
+          wrY,
+          armParam,
+          bendParam,
+          shRoll,
+          upperTheta,
+          upperWorldRot,
+          forearmWorldRot,
+          handWorldRot,
+          liveShX,
+          liveShY,
+          liveElX,
+          liveElY,
+          liveWrX,
+          liveWrY,
+          uUx,
+          uUy,
+          innerUx,
+          innerUy,
+          uFx,
+          uFy,
+          nFx,
+          nFy,
+          innerFx,
+          innerFy,
+          cosSpin,
+          hasOpenHand,
+          elbowR: Math.max(24, joint.elbowRadiusPx || 56),
+        };
+      } else if (id === 'hand_R_open' || id === 'hand_L_open') {
+        opacity = 0;
+      }
+    }
+
     const applyHeadTransform = (
       x: number,
       y: number,
@@ -795,6 +966,104 @@ export class Live2DWebGLRenderer {
         const [rxArm, ryArm] = rotate2D(x - shoulderX, y - shoulderY, 0, 0, shRoll);
         x = liveShX + rxArm;
         y = liveShY + ryArm;
+      } else if (id === 'arm_R_upper' || id === 'arm_L_upper') {
+        if (armFK) {
+          const R = armFK.elbowR;
+          const dxS = bx0 - armFK.shX;
+          const dyS = by0 - armFK.shY;
+          const alongS = dxS * armFK.uUx + dyS * armFK.uUy;
+          // Gentle shoulder-socket cap softening near top/inner shoulder; strictly rigid past 0.25 * R
+          const capW = 0.68 + 0.32 * smoothstep(-R * 0.45, R * 0.25, alongS);
+
+          let uxLocal = bx0;
+          let uyLocal = by0;
+          // Subtle inner-elbow sleeve tuck when elbow bends sharply so wide sleeves never bulge in the crook
+          if (armFK.bendParam > 0.35) {
+            const dxE = bx0 - armFK.elX;
+            const dyE = by0 - armFK.elY;
+            const distE = Math.hypot(dxE, dyE);
+            const innerE = dxE * armFK.innerUx + dyE * armFK.innerUy;
+            if (innerE > 0 && distE < R * 1.45) {
+              const bendCrease = smoothstep(0.35, 1.0, armFK.bendParam);
+              const proxE = 1 - smoothstep(R * 0.15, R * 1.45, distE);
+              const innerW = smoothstep(0, R * 0.65, innerE);
+              const tuckPx = bendCrease * proxE * innerW * R * 0.16;
+              uxLocal -= armFK.innerUx * tuckPx;
+              uyLocal -= armFK.innerUy * tuckPx;
+            }
+          }
+
+          const rot = armFK.shRoll + armFK.upperTheta * capW;
+          const [rxU, ryU] = rotate2D(uxLocal - armFK.shX, uyLocal - armFK.shY, 0, 0, rot);
+          x = armFK.liveShX + rxU;
+          y = armFK.liveShY + ryU;
+        } else {
+          [x, y] = evalBodyPoint(x, y, 1.0, true);
+        }
+      } else if (id === 'arm_R_forearm' || id === 'arm_L_forearm') {
+        if (armFK) {
+          const R = armFK.elbowR;
+          let dxE = bx0 - armFK.elX;
+          let dyE = by0 - armFK.elY;
+          const distE = Math.hypot(dxE, dyE);
+          if (armFK.bendParam > 0.15 && distE < R * 1.35) {
+            const bendSoft = smoothstep(0.15, 1.0, armFK.bendParam);
+            const proxE = 1 - smoothstep(R * 0.12, R * 1.35, distE);
+            const alongF = dxE * armFK.uFx + dyE * armFK.uFy;
+            const innerF = dxE * armFK.innerFx + dyE * armFK.innerFy;
+            if (innerF > 0) {
+              // Inner-elbow crease softening (inner side only)
+              const inW = smoothstep(0, R * 0.65, innerF);
+              const creaseTuck = bendSoft * proxE * inW * R * 0.14;
+              dxE -= armFK.innerFx * creaseTuck;
+              dyE -= armFK.innerFy * creaseTuck;
+            } else {
+              // Subtle outer-elbow roundness preservation for feathered dome glide
+              const outW =
+                smoothstep(0, R * 0.70, -innerF) * smoothstep(R * 0.85, -R * 0.15, alongF);
+              const domePush = bendSoft * proxE * outW * R * 0.05;
+              dxE -= armFK.innerFx * domePush;
+              dyE -= armFK.innerFy * domePush;
+            }
+          }
+          const [rxF, ryF] = rotate2D(dxE, dyE, 0, 0, armFK.forearmWorldRot);
+          x = armFK.liveElX + rxF;
+          y = armFK.liveElY + ryF;
+        } else {
+          [x, y] = evalBodyPoint(x, y, 1.0, true);
+        }
+      } else if (
+        id === 'hand_R' ||
+        id === 'hand_R_open' ||
+        id === 'hand_L' ||
+        id === 'hand_L_open'
+      ) {
+        if (armFK) {
+          const isOpenHand = id === 'hand_R_open' || id === 'hand_L_open';
+          const dxW = bx0 - armFK.wrX;
+          const dyW = by0 - armFK.wrY;
+          const along = dxW * armFK.uFx + dyW * armFK.uFy;
+          let perp = dxW * armFK.nFx + dyW * armFK.nFy;
+
+          if (armFK.hasOpenHand) {
+            perp *= isOpenHand
+              ? Math.max(0.08, -armFK.cosSpin)
+              : Math.max(0.08, armFK.cosSpin);
+          } else {
+            perp *=
+              armFK.cosSpin >= 0
+                ? Math.max(0.08, armFK.cosSpin)
+                : Math.min(-0.08, armFK.cosSpin);
+          }
+
+          const rxLocal = along * armFK.uFx + perp * armFK.nFx;
+          const ryLocal = along * armFK.uFy + perp * armFK.nFy;
+          const [rxH, ryH] = rotate2D(rxLocal, ryLocal, 0, 0, armFK.handWorldRot);
+          x = armFK.liveWrX + rxH;
+          y = armFK.liveWrY + ryH;
+        } else {
+          [x, y] = evalBodyPoint(x, y, 1.0, true);
+        }
       } else if (id === 'hip_bag_plush') {
         const rootX = part.meta.pivot[0] * W;
         const rootY = part.meta.pivot[1] * H;
