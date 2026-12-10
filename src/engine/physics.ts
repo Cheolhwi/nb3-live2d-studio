@@ -12,18 +12,20 @@ import { MultiPendulumChain } from './bezierWarp';
  * - 2D Eye Jelly highlights + outer eyelash micro-wiggle
  */
 export class Live2DPhysicsEngine {
+  // Cascading Live2D master hair physics hierarchy (Front fast/short -> Side mid -> Back heavy/long,
+  // with strictly monotonically decreasing tip reaction so head shakes produce one unified wave)
   private hairFrontChain = new MultiPendulumChain([
-    { length: 0.82, reaction: 0.95, damping: 6.2, stiffness: 52, scale: 1.0 },
+    { length: 0.55, reaction: 1.05, damping: 6.6, stiffness: 58, scale: 1.0 },
   ]);
 
   private hairSideChain = new MultiPendulumChain([
-    { length: 0.95, reaction: 1.0, damping: 5.4, stiffness: 46, scale: 0.85 },
-    { length: 1.25, reaction: 1.18, damping: 4.3, stiffness: 36, scale: 1.15 },
+    { length: 0.80, reaction: 0.95, damping: 5.6, stiffness: 46, scale: 0.85 },
+    { length: 0.98, reaction: 0.88, damping: 4.8, stiffness: 36, scale: 1.12 },
   ]);
 
   private hairBackChain = new MultiPendulumChain([
-    { length: 1.15, reaction: 0.92, damping: 5.0, stiffness: 38, scale: 0.85 },
-    { length: 1.45, reaction: 1.12, damping: 4.0, stiffness: 30, scale: 1.15 },
+    { length: 1.12, reaction: 0.85, damping: 5.0, stiffness: 38, scale: 0.85 },
+    { length: 1.40, reaction: 0.76, damping: 4.3, stiffness: 30, scale: 1.12 },
   ]);
 
   private kemonoEarChain = new MultiPendulumChain([
@@ -181,29 +183,34 @@ export class Live2DPhysicsEngine {
       const clothMult = config.clothIntensity;
       const jellyMult = config.eyeJellyIntensity;
 
-      const breeze1 = Math.sin(this.elapsed * 1.45) * 0.045 + Math.sin(this.elapsed * 2.7) * 0.015;
-      const breeze2 = Math.sin(this.elapsed * 1.2 + 0.8) * 0.05;
+      // Phase-locked ambient breeze across Front (0) -> Side (-0.35 rad) -> Back (-0.75 rad)
+      const breezeFront = Math.sin(this.elapsed * 1.42) * 0.042 + Math.sin(this.elapsed * 2.65) * 0.012;
+      const breezeSide = Math.sin(this.elapsed * 1.42 - 0.35) * 0.046 + Math.sin(this.elapsed * 2.65 - 0.35) * 0.014;
+      const breezeBack = Math.sin(this.elapsed * 1.42 - 0.75) * 0.048 + Math.sin(this.elapsed * 2.65 - 0.75) * 0.014;
 
       const headGravityTilt = (-out.ParamAngleZ / 30) * 0.72 + (-out.ParamBodyAngleZ / 15) * 0.35;
       const backHairGravityTilt = (-out.ParamAngleZ / 30) * 0.55 + (-out.ParamBodyAngleZ / 15) * 0.25;
       const hairVerticalFlutter = Math.max(-6, Math.min(6, vBodyY * 0.45));
-      const hairImpulse = (-vx * 0.017 - vz * 0.025 - vbz * 0.032) * 16 + hairVerticalFlutter;
-      const backHairImpulse = (-vx * 0.015 - vz * 0.020 - vbz * 0.024) * 15 + hairVerticalFlutter * 0.75;
+      const hairFrontImpulse = (-vx * 0.016 - vz * 0.024 - vbz * 0.026) * 15 + hairVerticalFlutter * 0.8;
+      const hairSideImpulse = (-vx * 0.017 - vbx * 0.018 - vz * 0.024 - vbz * 0.030) * 16 + hairVerticalFlutter;
+      const backHairImpulse = (-vx * 0.011 - vbx * 0.036 - vz * 0.018 - vbz * 0.028) * 14 + hairVerticalFlutter * 0.7;
 
+      // Soft tanh saturation prevents flat-clipping snaps on rapid head shakes while staying strictly inside [-1.15, 1.15]
       const clampPhys = (v: number): number =>
-        Number.isFinite(v) ? Math.max(-1.2, Math.min(1.2, v)) : 0;
+        Number.isFinite(v) ? Math.tanh(v / 1.12) * 1.12 : 0;
 
-      const [hf] = this.hairFrontChain.step(dt, headGravityTilt * 0.68 + breeze1 * 0.75, hairImpulse * 0.85, kMult, dMult);
+      const [hf] = this.hairFrontChain.step(dt, headGravityTilt * 0.68 + breezeFront * 0.75, hairFrontImpulse * 0.85, kMult, dMult);
       out.ParamHairFront = clampPhys(hf);
 
-      const [hs1, hs2] = this.hairSideChain.step(dt, headGravityTilt + breeze1, hairImpulse * 1.15, kMult, dMult);
+      const [hs1, hs2] = this.hairSideChain.step(dt, headGravityTilt + breezeSide, hairSideImpulse * 1.05, kMult, dMult);
       out.ParamHairSide1 = clampPhys(hs1);
       out.ParamHairSide2 = clampPhys(hs2);
 
+      // Static AngleX counter-parallax lives strictly in webglRenderer.ts — never fight hairSide's rest center in physics!
       const [hb1, hb2] = this.hairBackChain.step(
         dt,
-        backHairGravityTilt - (out.ParamAngleX / 30) * 0.22 + breeze2,
-        backHairImpulse * 0.9,
+        backHairGravityTilt + breezeBack,
+        backHairImpulse * 0.92,
         kMult,
         dMult
       );
@@ -237,8 +244,8 @@ export class Live2DPhysicsEngine {
       // Dangling green heart earring
       const [earringOut] = this.earringChain.step(
         dt,
-        headGravityTilt * 1.1 + breeze1 * 1.3,
-        hairImpulse * 1.35,
+        headGravityTilt * 1.1 + breezeSide * 1.3,
+        hairSideImpulse * 1.35,
         kMult,
         dMult * 0.9
       );
@@ -248,7 +255,7 @@ export class Live2DPhysicsEngine {
       const propBodyImpulse = bodyImpulse - vBodyY * 1.3;
       const [, bagTip] = this.bagChain.step(
         dt,
-        (bodyGravityTilt * 1.15 + breeze2 * 1.1) * clothMult,
+        (bodyGravityTilt * 1.15 + breezeBack * 1.1) * clothMult,
         propBodyImpulse * 1.28 * clothMult,
         kMult * 0.88,
         dMult * 0.92
@@ -258,7 +265,7 @@ export class Live2DPhysicsEngine {
       // Heavier retro camera + crossbody strap
       const [camOut] = this.cameraChain.step(
         dt,
-        (bodyGravityTilt * 0.8 + breeze1 * 0.5) * clothMult,
+        (bodyGravityTilt * 0.8 + breezeFront * 0.5) * clothMult,
         propBodyImpulse * 0.9 * clothMult,
         kMult,
         dMult

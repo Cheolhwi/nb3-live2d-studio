@@ -40,16 +40,34 @@ const CUBISM_PARAM_ALIASES: Record<string, { target: ParamId; scale: number }> =
   ParamArmLB: { target: 'ParamArmL', scale: 0.1 },
   ParamArmL01: { target: 'ParamArmL', scale: 0.1 },
   ParamArmL02: { target: 'ParamArmL', scale: 0.1 },
+  ParamArmLA01: { target: 'ParamArmL', scale: 0.1 },
+  ParamArmLA02: { target: 'ParamArmL', scale: 0.1 },
+  ParamArmLB01: { target: 'ParamArmL', scale: 0.1 },
+  ParamArmLB02: { target: 'ParamArmL', scale: 0.1 },
   ParamArmRA: { target: 'ParamArmR', scale: 0.1 },
   ParamArmRB: { target: 'ParamArmR', scale: 0.1 },
   ParamArmR01: { target: 'ParamArmR', scale: 0.1 },
   ParamArmR02: { target: 'ParamArmR', scale: 0.1 },
+  ParamArmRA01: { target: 'ParamArmR', scale: 0.1 },
+  ParamArmRA02: { target: 'ParamArmR', scale: 0.1 },
+  ParamArmRB01: { target: 'ParamArmR', scale: 0.1 },
+  ParamArmRB02: { target: 'ParamArmR', scale: 0.1 },
   ParamArmL03: { target: 'ParamArmLBend', scale: 0.1 },
+  ParamArmLA03: { target: 'ParamArmLBend', scale: 0.1 },
+  ParamArmLB03: { target: 'ParamArmLBend', scale: 0.1 },
+  ParamHandL: { target: 'ParamArmLBend', scale: 0.1 },
   ParamHandLB: { target: 'ParamArmLBend', scale: 0.1 },
   ParamArmR03: { target: 'ParamArmRBend', scale: 0.1 },
+  ParamArmRA03: { target: 'ParamArmRBend', scale: 0.1 },
+  ParamArmRB03: { target: 'ParamArmRBend', scale: 0.1 },
+  ParamHandR: { target: 'ParamArmRBend', scale: 0.1 },
   ParamHandRB: { target: 'ParamArmRBend', scale: 0.1 },
+  ParamArmChange: { target: 'ParamArmR', scale: 0.85 },
   ParamShoulder: { target: 'ParamBodyOffsetY', scale: 0.35 },
 };
+
+const RAISED_ARM_PART_R = /^Part(01)?ArmR(B|02)/i;
+const RAISED_ARM_PART_L = /^Part(01)?ArmL(B|02)/i;
 
 function cubicAt(u: number, p0: number, p1: number, p2: number, p3: number): number {
   const inv = 1 - u;
@@ -188,7 +206,38 @@ export function parseMotion3Json(rawData: unknown, fileName = 'imported.motion3.
   const tracksByParam = new Map<ParamId, { track: MotionTrack; priority: number }>();
 
   for (const curve of data.Curves) {
-    if (curve.Target !== 'Parameter' || !curve.Id || !Array.isArray(curve.Segments)) {
+    if (!curve.Id || !Array.isArray(curve.Segments)) {
+      continue;
+    }
+
+    // Support PartOpacity raised-arm pose switches (Haru/Hiyori/Mao/Natori PartArmB/PartArmRB/PartArmLB)
+    if (curve.Target === 'PartOpacity') {
+      const targetArm: ParamId | null = RAISED_ARM_PART_R.test(curve.Id)
+        ? 'ParamArmR'
+        : RAISED_ARM_PART_L.test(curve.Id)
+          ? 'ParamArmL'
+          : null;
+      if (!targetArm) continue;
+      const decoded = decodeSegments(curve.Segments, 0.86);
+      if (decoded.segments.length === 0 || decoded.maxV < 0.45) continue;
+      const existing = tracksByParam.get(targetArm);
+      if (!existing) {
+        tracksByParam.set(targetArm, {
+          priority: 0,
+          track: {
+            param: targetArm,
+            mode: 'override',
+            keyframes: [],
+            cubismSegments: decoded.segments,
+            fadeIn: typeof curve.FadeInTime === 'number' && curve.FadeInTime >= 0 ? curve.FadeInTime : undefined,
+            fadeOut: typeof curve.FadeOutTime === 'number' && curve.FadeOutTime >= 0 ? curve.FadeOutTime : undefined,
+          },
+        });
+      }
+      continue;
+    }
+
+    if (curve.Target !== 'Parameter') {
       continue;
     }
 
@@ -211,24 +260,27 @@ export function parseMotion3Json(rawData: unknown, fileName = 'imported.motion3.
     if (!mappedParam) continue;
     const paramMeta = VALID_PARAM_MAP.get(mappedParam)!;
 
-    // Auto-normalize Cubism models whose ParamArmL/R runs [-10, 10] instead of [-1, 1]
-    const rawDecoded = decodeSegments(curve.Segments, scale);
-    if (rawDecoded.segments.length === 0) continue;
+    // Auto-normalize Cubism models whose arm params run [-10, 10] or [-30, 30] instead of [-1, 1]
+    const rawUnscaled = decodeSegments(curve.Segments, 1);
+    if (rawUnscaled.segments.length === 0) continue;
 
-    let finalSegments = rawDecoded.segments;
-    let minV = rawDecoded.minV;
-    let maxV = rawDecoded.maxV;
-
+    let effectiveScale = scale;
+    const rawMaxAbs = Math.max(Math.abs(rawUnscaled.minV), Math.abs(rawUnscaled.maxV));
     if (
-      (mappedParam === 'ParamArmL' || mappedParam === 'ParamArmR') &&
-      scale === 1 &&
-      Math.max(Math.abs(minV), Math.abs(maxV)) > 1.5
+      mappedParam === 'ParamArmL' ||
+      mappedParam === 'ParamArmR' ||
+      mappedParam === 'ParamArmLBend' ||
+      mappedParam === 'ParamArmRBend'
     ) {
-      const rescaled = decodeSegments(curve.Segments, 0.1);
-      finalSegments = rescaled.segments;
-      minV = rescaled.minV;
-      maxV = rescaled.maxV;
+      if (rawMaxAbs > 12) effectiveScale = 1 / 30;
+      else if (rawMaxAbs > 1.5) effectiveScale = 0.1;
+      else effectiveScale = scale === 0.1 ? 1.0 : scale;
     }
+
+    const decoded = effectiveScale === 1 ? rawUnscaled : decodeSegments(curve.Segments, effectiveScale);
+    const finalSegments = decoded.segments;
+    const minV = decoded.minV;
+    const maxV = decoded.maxV;
 
     // Skip inactive placeholder curves sitting flat at defaultValue (Cubism exports ~67% flat curves)
     const excursion = maxV - minV;

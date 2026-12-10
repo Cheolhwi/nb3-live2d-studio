@@ -364,7 +364,7 @@ export default function App() {
         effectiveParams.ParamAngleZ = clampVal(effectiveParams.ParamAngleZ - cursorSmooth.x * 7.5 * cursorHeadBodyScale, -30, 30);
         effectiveParams.ParamBodyAngleX = clampVal(effectiveParams.ParamBodyAngleX + cursorSmooth.x * 9 * cursorHeadBodyScale, -15, 15);
         effectiveParams.ParamBodyAngleZ = clampVal(effectiveParams.ParamBodyAngleZ - cursorSmooth.x * 4.5 * cursorHeadBodyScale, -12, 12);
-        const gazeScale = motionResult.drivesEyes ? 0.22 : 1.0;
+        const gazeScale = motionResult.active ? 0.22 : 1.0;
         effectiveParams.ParamEyeBallX = clampVal(effectiveParams.ParamEyeBallX + cursorSmooth.x * 0.88 * gazeScale, -1, 1);
         effectiveParams.ParamEyeBallY = clampVal(effectiveParams.ParamEyeBallY - cursorSmooth.y * 0.72 * gazeScale, -1, 1);
       } else if (modeRef.current === 'demo' && !motionResult.active) {
