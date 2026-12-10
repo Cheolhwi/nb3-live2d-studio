@@ -1,3 +1,19 @@
+import type { DeformerTree } from './deformerTree';
+
+export type {
+  ArtMeshNode,
+  DeformerNode,
+  DeformerTree,
+  MeshKeyform,
+  MeshParamBinding,
+  RotationDeformer,
+  RotationKeyform,
+  RotationParamBinding,
+  WarpDeformer,
+  WarpKeyform,
+  WarpParamBinding,
+} from './deformerTree';
+
 export type ParamId =
   | 'ParamAngleX'
   | 'ParamAngleY'
@@ -116,6 +132,7 @@ export interface RigManifest {
     R?: ArmJointRig;
     L?: ArmJointRig;
   };
+  deformerTree?: DeformerTree;
 }
 
 export interface ExpressionPreset {
