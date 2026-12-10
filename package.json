@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "server": "node server/index.mjs",
-    "studio": "node server/index.mjs & vite",
+    "studio": "trap 'kill 0' INT TERM EXIT; node server/index.mjs & vite",
     "decompose": "node scripts/auto_decompose.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview"

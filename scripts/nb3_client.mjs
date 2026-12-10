@@ -18,7 +18,9 @@ export function loadLocalEnv(rootDir = path.resolve(path.dirname(new URL(import.
     if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
       val = val.slice(1, -1);
     }
-    if (!process.env[key] && val) {
+    const existing = (process.env[key] || '').trim();
+    const existingInvalidKey = key === 'NB3_API_KEY' && existing && !/^[\x21-\x7E]+$/.test(existing.replace(/^Bearer\s+/i, ''));
+    if ((!existing || existingInvalidKey) && val) {
       process.env[key] = val;
     }
   }
