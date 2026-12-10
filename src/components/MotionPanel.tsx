@@ -13,7 +13,28 @@ export interface MotionPanelProps {
   onAddToQueue: (clipId: string) => void;
   onRemoveFromQueue: (index: number) => void;
   onClearQueue: () => void;
-  onImportMotion3Files?: (files: FileList) => Promise<{ imported: number; error?: string }>;
+  onImportMotionFiles?: (
+    files: FileList
+  ) => Promise<{ imported: number; error?: string; label?: string }>;
+  onLoadAiSample?: (
+    kind: 'bvh' | 'arkit'
+  ) => Promise<{ ok: boolean; error?: string; label?: string }>;
+}
+
+function getFormatBadge(motion: MotionClip): string | null {
+  const fmt = motion.sourceFormat ?? (motion.source === 'motion3' ? 'motion3' : undefined);
+  switch (fmt) {
+    case 'bvh':
+      return 'BVH';
+    case 'kimodo':
+      return 'KIMODO';
+    case 'arkit':
+      return 'ARKIT';
+    case 'motion3':
+      return 'M3';
+    default:
+      return null;
+  }
 }
 
 export function MotionPanel({
@@ -28,10 +49,41 @@ export function MotionPanel({
   onAddToQueue,
   onRemoveFromQueue,
   onClearQueue,
-  onImportMotion3Files,
+  onImportMotionFiles,
+  onLoadAiSample,
 }: MotionPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [importHint, setImportHint] = useState<string | null>(null);
+  const [loadingSample, setLoadingSample] = useState<'bvh' | 'arkit' | null>(null);
+  const hintTimerRef = useRef<number | null>(null);
+
+  const showHint = (message: string) => {
+    setImportHint(message);
+    if (hintTimerRef.current !== null) {
+      window.clearTimeout(hintTimerRef.current);
+    }
+    hintTimerRef.current = window.setTimeout(() => {
+      setImportHint(null);
+      hintTimerRef.current = null;
+    }, 3200);
+  };
+
+  const triggerSample = async (kind: 'bvh' | 'arkit') => {
+    if (!onLoadAiSample || loadingSample !== null) return;
+    setLoadingSample(kind);
+    try {
+      const res = await onLoadAiSample(kind);
+      if (res.error) {
+        showHint(res.error);
+      } else if (res.label) {
+        showHint(`已加载并播放 ${res.label}`);
+      }
+    } catch (err) {
+      showHint(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingSample(null);
+    }
+  };
   const motionById = useMemo(() => {
     const map = new Map<string, MotionClip>();
     for (const m of motions) {
@@ -95,6 +147,7 @@ export function MotionPanel({
       <div className="grid grid-cols-2 gap-1.5">
         {motions.map((motion) => {
           const isActive = playback.playing && playback.activeClipId === motion.id;
+          const badge = getFormatBadge(motion);
           return (
             <div
               key={motion.id}
@@ -108,13 +161,24 @@ export function MotionPanel({
                 type="button"
                 onClick={() => onPlaySingle(motion.id)}
                 title={`${motion.description} (${motion.duration.toFixed(1)}s)`}
-                className={`flex-1 min-w-0 px-2 text-left text-[12px] truncate cursor-pointer relative transition-colors ${
+                className={`flex-1 min-w-0 px-2 flex items-center justify-between gap-1 text-left text-[12px] cursor-pointer relative transition-colors ${
                   isActive
                     ? 'bg-[var(--ink)] text-white font-medium'
                     : 'bg-paper text-[var(--ink)] hover:bg-[var(--soft)]'
                 }`}
               >
-                {motion.nameZh}
+                <span className="truncate">{motion.nameZh}</span>
+                {badge && (
+                  <span
+                    className={`shrink-0 px-1 py-[1px] text-[9px] leading-none font-mono tracking-tight border ${
+                      isActive
+                        ? 'border-white/35 text-white/90 bg-white/10'
+                        : 'border-[var(--line)] text-[var(--grey)] bg-[var(--soft)]'
+                    }`}
+                  >
+                    {badge}
+                  </span>
+                )}
                 {isActive && (
                   <span
                     aria-hidden="true"
@@ -169,38 +233,71 @@ export function MotionPanel({
             一键连播演示
           </button>
         )}
-        {onImportMotion3Files && (
+        {onImportMotionFiles && (
           <>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              title="直接导入标准 Live2D Cubism .motion3.json 动作文件并播放"
+              title="支持 Live2D .motion3.json、BVH 骨骼动捕、Kimodo JSON、Audio2Face ARKit-52 CSV/JSON"
               className="h-7 px-2 border border-[var(--line)] bg-paper text-[11px] text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)] cursor-pointer transition-colors shrink-0"
             >
-              导入 motion3
+              导入动作
             </button>
             <input
               ref={fileInputRef}
               type="file"
-              accept=".json,.motion3.json"
+              accept=".json,.bvh,.csv"
               multiple
               className="hidden"
               onChange={async (e) => {
                 const files = e.target.files;
                 if (!files || files.length === 0) return;
-                const res = await onImportMotion3Files(files);
+                const res = await onImportMotionFiles(files);
                 e.target.value = '';
                 if (res.error) {
-                  setImportHint(res.error);
+                  showHint(res.error);
                 } else if (res.imported > 0) {
-                  setImportHint(`已导入 ${res.imported} 个 .motion3.json`);
+                  showHint(
+                    res.label
+                      ? `已导入 ${res.imported} 个动作（${res.label}）`
+                      : `已导入 ${res.imported} 个动作文件`
+                  );
                 }
-                setTimeout(() => setImportHint(null), 3200);
               }}
             />
           </>
         )}
       </div>
+
+      {/* Compact 2-Button AI Motion Bridge Sample Strip */}
+      {onLoadAiSample && (
+        <div className="mt-2 pt-2 border-t border-[var(--line)]">
+          <div className="flex items-center justify-between mb-1.5">
+            <span className="text-[10px] tracking-[0.02em] text-[var(--muted)]">AI 动作桥接示例</span>
+            <span className="num text-[10px] text-[var(--muted)]">BVH / ARKit-52</span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              disabled={loadingSample !== null}
+              onClick={() => triggerSample('bvh')}
+              title="加载并播放 30fps BVH 上半身骨骼动捕示例（含 3 节脊柱 LBS 与手臂重定向）"
+              className="h-7 px-2 border border-[var(--line)] bg-paper text-[11px] text-[var(--ink)] hover:border-[var(--ink)] hover:bg-[var(--soft)] disabled:opacity-50 cursor-pointer transition-colors truncate"
+            >
+              {loadingSample === 'bvh' ? '加载中…' : 'BVH 骨骼示例'}
+            </button>
+            <button
+              type="button"
+              disabled={loadingSample !== null}
+              onClick={() => triggerSample('arkit')}
+              title="加载并播放 NVIDIA Audio2Face ARKit-52 面捕 CSV 示例"
+              className="h-7 px-2 border border-[var(--line)] bg-paper text-[11px] text-[var(--ink)] hover:border-[var(--ink)] hover:bg-[var(--soft)] disabled:opacity-50 cursor-pointer transition-colors truncate"
+            >
+              {loadingSample === 'arkit' ? '加载中…' : 'ARKit 52 示例'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {importHint && (
         <div className="mt-1.5 text-[10px] text-[var(--grey)] truncate">{importHint}</div>

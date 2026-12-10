@@ -1,5 +1,7 @@
 import {
   PARAM_DEFINITIONS,
+  type BoneOverride,
+  type BoneOverrideMap,
   type EasingType,
   type MotionClip,
   type MotionKeyframe,
@@ -2509,10 +2511,93 @@ export const DEFAULT_COMBO_IDS: string[] = ['wave', 'jump', 'shy', 'bow'];
 
 export interface MotionApplyResult {
   params: ParamValues;
+  boneOverrides?: BoneOverrideMap;
   active: boolean;
   drivesEyes: boolean;
   drivesBreath: boolean;
   state: MotionPlaybackState;
+}
+
+type BoneOverrideChannel = 'tx' | 'ty' | 'angleDeg' | 'scaleX' | 'scaleY' | 'opacity';
+const BONE_OVERRIDE_CHANNELS: readonly BoneOverrideChannel[] = [
+  'tx',
+  'ty',
+  'angleDeg',
+  'scaleX',
+  'scaleY',
+  'opacity',
+];
+
+function boneChannelIdentity(ch: BoneOverrideChannel): number {
+  return ch === 'scaleX' || ch === 'scaleY' || ch === 'opacity' ? 1 : 0;
+}
+
+function cloneBoneOverrideMap(map: BoneOverrideMap): BoneOverrideMap {
+  const copy: BoneOverrideMap = {};
+  for (const key in map) {
+    copy[key] = { ...map[key] };
+  }
+  return copy;
+}
+
+function scaleBoneOverrideMap(
+  map: BoneOverrideMap | null | undefined,
+  weight: number
+): BoneOverrideMap | undefined {
+  if (!map || weight <= 1e-5) return undefined;
+  const out: BoneOverrideMap = {};
+  let hasAny = false;
+  for (const key in map) {
+    const src = map[key];
+    const dst: BoneOverride = { mode: src.mode };
+    for (let i = 0; i < BONE_OVERRIDE_CHANNELS.length; i++) {
+      const ch = BONE_OVERRIDE_CHANNELS[i];
+      const v = src[ch];
+      if (v !== undefined) {
+        const id = boneChannelIdentity(ch);
+        dst[ch] = id + (v - id) * weight;
+      }
+    }
+    out[key] = dst;
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
+}
+
+function blendBoneOverrideMaps(
+  outMap: BoneOverrideMap | undefined,
+  actMap: BoneOverrideMap | undefined,
+  blendT: number
+): BoneOverrideMap | undefined {
+  if (!outMap && !actMap) return undefined;
+  if (!outMap) return scaleBoneOverrideMap(actMap, blendT);
+  if (!actMap) return scaleBoneOverrideMap(outMap, 1 - blendT);
+
+  const keys = new Set<string>([...Object.keys(outMap), ...Object.keys(actMap)]);
+  const merged: BoneOverrideMap = {};
+  for (const key of keys) {
+    const o = outMap[key];
+    const a = actMap[key];
+    const dst: BoneOverride = {
+      mode:
+        a?.mode === 'override' || o?.mode === 'override'
+          ? 'override'
+          : (a?.mode ?? o?.mode ?? 'add'),
+    };
+    for (let i = 0; i < BONE_OVERRIDE_CHANNELS.length; i++) {
+      const ch = BONE_OVERRIDE_CHANNELS[i];
+      const ov = o?.[ch];
+      const av = a?.[ch];
+      if (ov !== undefined || av !== undefined) {
+        const id = boneChannelIdentity(ch);
+        const v0 = ov ?? id;
+        const v1 = av ?? id;
+        dst[ch] = v0 + (v1 - v0) * blendT;
+      }
+    }
+    merged[key] = dst;
+  }
+  return merged;
 }
 
 const STOP_FADE_DURATION = 0.18;
@@ -2534,6 +2619,7 @@ export class Live2DMotionPlayer {
   private outgoingClip: MotionClip | null = null;
   private outgoingElapsed = 0;
   private outgoingSnapshot: ParamValues | null = null;
+  private outgoingBoneOverridesSnapshot: BoneOverrideMap | null = null;
   private outgoingSnapshotDrivesEyes = false;
   private outgoingSnapshotDrivesBreath = false;
   private crossfadeElapsed = 0;
@@ -2541,12 +2627,14 @@ export class Live2DMotionPlayer {
 
   // Graceful stop fade-out state
   private stopFadeFrom: ParamValues | null = null;
+  private stopFadeBoneOverrides: BoneOverrideMap | null = null;
   private stopFadeElapsed = 0;
   private stopFadeDrivesEyes = false;
   private stopFadeDrivesBreath = false;
 
-  // Last emitted params for seamless mid-flight transitions or graceful stop
+  // Last emitted params & bone overrides for seamless mid-flight transitions or graceful stop
   private lastOutputParams: ParamValues | null = null;
+  private lastOutputBoneOverrides: BoneOverrideMap | null = null;
 
   constructor(clips: MotionClip[] = BUILTIN_MOTIONS) {
     for (const clip of clips) {
@@ -2570,6 +2658,7 @@ export class Live2DMotionPlayer {
       this.loop = opts.loop;
     }
     this.stopFadeFrom = null;
+    this.stopFadeBoneOverrides = null;
     this.stopFadeElapsed = 0;
     this.stopFadeDrivesEyes = false;
     this.stopFadeDrivesBreath = false;
@@ -2597,6 +2686,7 @@ export class Live2DMotionPlayer {
       this.loop = opts.loop;
     }
     this.stopFadeFrom = null;
+    this.stopFadeBoneOverrides = null;
     this.stopFadeElapsed = 0;
     this.stopFadeDrivesEyes = false;
     this.stopFadeDrivesBreath = false;
@@ -2615,6 +2705,9 @@ export class Live2DMotionPlayer {
     if (this.playing && this.lastOutputParams) {
       const currentClip = this.activeClipId ? this.clips.get(this.activeClipId) ?? null : null;
       this.stopFadeFrom = { ...this.lastOutputParams };
+      this.stopFadeBoneOverrides = this.lastOutputBoneOverrides
+        ? cloneBoneOverrideMap(this.lastOutputBoneOverrides)
+        : null;
       this.stopFadeElapsed = 0;
       this.stopFadeDrivesEyes =
         (currentClip ? this.clipDrivesEyes(currentClip) : false) ||
@@ -2635,6 +2728,7 @@ export class Live2DMotionPlayer {
     this.outgoingClip = null;
     this.outgoingElapsed = 0;
     this.outgoingSnapshot = null;
+    this.outgoingBoneOverridesSnapshot = null;
     this.outgoingSnapshotDrivesEyes = false;
     this.outgoingSnapshotDrivesBreath = false;
     this.crossfadeElapsed = 0;
@@ -2682,16 +2776,23 @@ export class Live2DMotionPlayer {
           out[id] = clampParam(id, blended);
         }
 
+        const fadedBoneOverrides = scaleBoneOverrideMap(this.stopFadeBoneOverrides, keepWeight);
+
         const drivesEyes = this.stopFadeDrivesEyes && keepWeight > 0.01;
         const drivesBreath = this.stopFadeDrivesBreath && keepWeight > 0.01;
         this.lastOutputParams = { ...out };
+        this.lastOutputBoneOverrides = fadedBoneOverrides
+          ? cloneBoneOverrideMap(fadedBoneOverrides)
+          : null;
 
         if (progress >= 1) {
           this.stopFadeFrom = null;
+          this.stopFadeBoneOverrides = null;
           this.stopFadeElapsed = 0;
           this.stopFadeDrivesEyes = false;
           this.stopFadeDrivesBreath = false;
           this.lastOutputParams = null;
+          this.lastOutputBoneOverrides = null;
           return {
             params: out,
             active: false,
@@ -2703,6 +2804,7 @@ export class Live2DMotionPlayer {
 
         return {
           params: out,
+          boneOverrides: fadedBoneOverrides,
           active: true,
           drivesEyes,
           drivesBreath,
@@ -2743,6 +2845,7 @@ export class Live2DMotionPlayer {
         this.outgoingClip = null;
         this.outgoingElapsed = 0;
         this.outgoingSnapshot = null;
+        this.outgoingBoneOverridesSnapshot = null;
         this.outgoingSnapshotDrivesEyes = false;
         this.outgoingSnapshotDrivesBreath = false;
         this.crossfadeElapsed = 0;
@@ -2771,6 +2874,7 @@ export class Live2DMotionPlayer {
           this.outgoingClip = activeClip;
           this.outgoingElapsed = this.elapsed;
           this.outgoingSnapshot = null;
+          this.outgoingBoneOverridesSnapshot = null;
           this.outgoingSnapshotDrivesEyes = false;
           this.outgoingSnapshotDrivesBreath = false;
           this.crossfadeElapsed = 0;
@@ -2802,7 +2906,7 @@ export class Live2DMotionPlayer {
       (this.outgoingClip !== null || this.outgoingSnapshot !== null) && this.crossfadeDuration > 0;
 
     // Evaluate active clip pose (never re-enable fadeIn once clip entered via crossfade)
-    const activeParams = this.evaluateClip(
+    const activeEval = this.evaluateClip(
       activeClip,
       this.elapsed,
       baseParams,
@@ -2811,26 +2915,41 @@ export class Live2DMotionPlayer {
     );
 
     let finalParams: ParamValues;
+    let finalBoneOverrides: BoneOverrideMap | undefined;
     let drivesEyes = this.clipDrivesEyes(activeClip);
     let drivesBreath = this.clipDrivesBreath(activeClip);
 
     if (isCrossfading && (this.outgoingClip || this.outgoingSnapshot)) {
       const blendT = smoothstep(this.crossfadeElapsed / this.crossfadeDuration);
-      const outgoingParams = this.outgoingSnapshot
-        ? this.outgoingSnapshot
-        : this.evaluateClip(
-            this.outgoingClip!,
-            Math.min(this.outgoingElapsed, this.outgoingClip!.duration),
-            baseParams,
-            false,
-            false
-          );
+      let outgoingParams: ParamValues;
+      let outgoingBoneOverrides: BoneOverrideMap | undefined;
+
+      if (this.outgoingSnapshot) {
+        outgoingParams = this.outgoingSnapshot;
+        outgoingBoneOverrides = this.outgoingBoneOverridesSnapshot ?? undefined;
+      } else {
+        const outEval = this.evaluateClip(
+          this.outgoingClip!,
+          Math.min(this.outgoingElapsed, this.outgoingClip!.duration),
+          baseParams,
+          false,
+          false
+        );
+        outgoingParams = outEval.params;
+        outgoingBoneOverrides = outEval.boneOverrides;
+      }
 
       finalParams = { ...baseParams };
       for (const id of ALL_PARAM_IDS) {
-        const blended = outgoingParams[id] + (activeParams[id] - outgoingParams[id]) * blendT;
+        const blended = outgoingParams[id] + (activeEval.params[id] - outgoingParams[id]) * blendT;
         finalParams[id] = clampParam(id, blended);
       }
+
+      finalBoneOverrides = blendBoneOverrideMaps(
+        outgoingBoneOverrides,
+        activeEval.boneOverrides,
+        blendT
+      );
 
       if (blendT < 0.99) {
         const outgoingEyes = this.outgoingSnapshot
@@ -2843,13 +2962,18 @@ export class Live2DMotionPlayer {
         if (outgoingBreath) drivesBreath = true;
       }
     } else {
-      finalParams = activeParams;
+      finalParams = activeEval.params;
+      finalBoneOverrides = activeEval.boneOverrides;
     }
 
     this.lastOutputParams = { ...finalParams };
+    this.lastOutputBoneOverrides = finalBoneOverrides
+      ? cloneBoneOverrideMap(finalBoneOverrides)
+      : null;
 
     return {
       params: finalParams,
+      boneOverrides: finalBoneOverrides,
       active: true,
       drivesEyes,
       drivesBreath,
@@ -2861,6 +2985,9 @@ export class Live2DMotionPlayer {
     if (this.lastOutputParams && (this.playing || this.stopFadeFrom !== null)) {
       const currentClip = this.activeClipId ? this.clips.get(this.activeClipId) ?? null : null;
       this.outgoingSnapshot = { ...this.lastOutputParams };
+      this.outgoingBoneOverridesSnapshot = this.lastOutputBoneOverrides
+        ? cloneBoneOverrideMap(this.lastOutputBoneOverrides)
+        : null;
       this.outgoingSnapshotDrivesEyes =
         (currentClip ? this.clipDrivesEyes(currentClip) : false) ||
         (this.outgoingClip ? this.clipDrivesEyes(this.outgoingClip) : false) ||
@@ -2884,6 +3011,7 @@ export class Live2DMotionPlayer {
     this.outgoingClip = null;
     this.outgoingElapsed = 0;
     this.outgoingSnapshot = null;
+    this.outgoingBoneOverridesSnapshot = null;
     this.outgoingSnapshotDrivesEyes = false;
     this.outgoingSnapshotDrivesBreath = false;
     this.crossfadeElapsed = 0;
@@ -2897,7 +3025,7 @@ export class Live2DMotionPlayer {
     baseParams: ParamValues,
     applyFadeIn: boolean,
     applyFadeOut: boolean
-  ): ParamValues {
+  ): { params: ParamValues; boneOverrides?: BoneOverrideMap } {
     const clampedT = clamp(t, 0, clip.duration);
 
     let envelope = 1;
@@ -2935,7 +3063,29 @@ export class Live2DMotionPlayer {
           : base + (sampled - base) * trackEnv;
       out[tr.param] = clampParam(tr.param, nextValue);
     }
-    return out;
+
+    let boneOverrides: BoneOverrideMap | undefined;
+    const boneTracks = clip.boneOverrideTracks;
+    if (boneTracks && boneTracks.length > 0 && envelope > 1e-5) {
+      boneOverrides = {};
+      for (let i = 0; i < boneTracks.length; i++) {
+        const btr = boneTracks[i];
+        const sampled = sampleKeyframes(btr.keyframes, clampedT);
+        const idVal = boneChannelIdentity(btr.channel);
+        const weighted = idVal + (sampled - idVal) * envelope;
+
+        let entry = boneOverrides[btr.deformerId];
+        if (!entry) {
+          entry = { mode: btr.mode ?? 'add' };
+          boneOverrides[btr.deformerId] = entry;
+        } else if (btr.mode === 'override') {
+          entry.mode = 'override';
+        }
+        entry[btr.channel] = weighted;
+      }
+    }
+
+    return { params: out, boneOverrides };
   }
 
   private clipDrivesEyes(clip: MotionClip): boolean {
@@ -2966,14 +3116,17 @@ export class Live2DMotionPlayer {
     this.outgoingClip = null;
     this.outgoingElapsed = 0;
     this.outgoingSnapshot = null;
+    this.outgoingBoneOverridesSnapshot = null;
     this.outgoingSnapshotDrivesEyes = false;
     this.outgoingSnapshotDrivesBreath = false;
     this.crossfadeElapsed = 0;
     this.crossfadeDuration = 0;
     this.stopFadeFrom = null;
+    this.stopFadeBoneOverrides = null;
     this.stopFadeElapsed = 0;
     this.stopFadeDrivesEyes = false;
     this.stopFadeDrivesBreath = false;
     this.lastOutputParams = null;
+    this.lastOutputBoneOverrides = null;
   }
 }

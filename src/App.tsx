@@ -20,6 +20,12 @@ import {
 import { Live2DPhysicsEngine } from './engine/physics';
 import { BUILTIN_MOTIONS, DEFAULT_COMBO_IDS, Live2DMotionPlayer } from './engine/motionPlayer';
 import { parseMotion3Json } from './engine/motion3Parser';
+import { parseArkitJson, parseAudio2FaceCsv } from './engine/arkitRetargeter';
+import {
+  parseBvh,
+  parseKimodoJson,
+  retargetSkeletonToMotionClip,
+} from './engine/skeletonRetargeter';
 import { compileAutoDeformerTree } from './engine/autoRigCompiler';
 import { worldDeltaToMeshLocalDelta } from './engine/deformerEvaluator';
 import { Live2DWebGLRenderer } from './engine/webglRenderer';
@@ -545,7 +551,12 @@ export default function App() {
         setMotionState(nextMotionState);
       }
 
-      rendererRef.current?.render(solved, renderOptionsRef.current, t);
+      rendererRef.current?.render(
+        solved,
+        renderOptionsRef.current,
+        t,
+        motionResult.boneOverrides
+      );
       stageRef.current?.syncOverlay();
       rafId = requestAnimationFrame(tick);
     };
@@ -632,29 +643,140 @@ export default function App() {
     setDraftQueue([]);
   }, []);
 
-  const handleImportMotion3Files = useCallback(async (files: FileList) => {
-    const importedClips: MotionClip[] = [];
-    let lastErr: string | undefined;
-    for (const file of Array.from(files)) {
-      try {
-        const text = await file.text();
-        const json = JSON.parse(text);
-        const clip = parseMotion3Json(json, file.name);
-        motionPlayerRef.current.registerClip(clip);
-        importedClips.push(clip);
-      } catch (err) {
-        lastErr = err instanceof Error ? err.message : String(err);
+  const registerAndPlayCustomClips = useCallback((clips: MotionClip[]) => {
+    if (clips.length === 0) return;
+    for (const clip of clips) {
+      motionPlayerRef.current.registerClip(clip);
+    }
+    setCustomMotions((prev) => {
+      const next = [...prev];
+      for (const clip of clips) {
+        const idx = next.findIndex((c) => c.id === clip.id);
+        if (idx >= 0) next[idx] = clip;
+        else next.push(clip);
       }
-    }
-    if (importedClips.length > 0) {
-      setCustomMotions((prev) => [...prev, ...importedClips]);
-      motionPlayerRef.current.play(importedClips[0].id, {
-        loop: motionPlayerRef.current.getState().loop,
-      });
-      setMotionState(motionPlayerRef.current.getState());
-    }
-    return { imported: importedClips.length, error: importedClips.length === 0 ? lastErr : undefined };
+      return next;
+    });
+    pinnedManualParamsRef.current = {};
+    motionPlayerRef.current.play(clips[0].id, {
+      loop: motionPlayerRef.current.getState().loop,
+    });
+    setMotionState(motionPlayerRef.current.getState());
   }, []);
+
+  const handleImportMotionFiles = useCallback(
+    async (files: FileList) => {
+      const importedClips: MotionClip[] = [];
+      let lastErr: string | undefined;
+
+      for (const file of Array.from(files)) {
+        try {
+          const text = await file.text();
+          const lowerName = file.name.toLowerCase();
+          const baseName =
+            file.name
+              .replace(/\.motion3\.json$/i, '')
+              .replace(/\.(json|bvh|csv)$/i, '')
+              .trim() || 'Imported Motion';
+
+          let clip: MotionClip;
+
+          if (lowerName.endsWith('.bvh')) {
+            const seq = parseBvh(text, baseName);
+            clip = retargetSkeletonToMotionClip(seq, manifestRef.current);
+          } else if (lowerName.endsWith('.csv')) {
+            clip = parseAudio2FaceCsv(text, file.name);
+          } else {
+            const parsed = JSON.parse(text) as unknown;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new Error(`无法识别的 JSON 动作格式: ${file.name}`);
+            }
+            const obj = parsed as Record<string, unknown>;
+            const isCubism = 'Meta' in obj || 'Curves' in obj;
+            const hasExplicitKimodo =
+              'posed_joints' in obj ||
+              'joints' in obj ||
+              'positions' in obj ||
+              'joint_positions' in obj;
+            const hasFramesArray = Array.isArray(obj.frames) && obj.frames.length > 0;
+            const framesAreNestedNumbers =
+              hasFramesArray && Array.isArray((obj.frames as unknown[])[0]);
+            const isArkit =
+              'blendshapes' in obj ||
+              'blendShapes' in obj ||
+              'weightMat' in obj ||
+              'facemask' in obj ||
+              'faceMask' in obj ||
+              'facsNames' in obj ||
+              (hasFramesArray && !framesAreNestedNumbers);
+
+            if (isCubism) {
+              clip = parseMotion3Json(obj, file.name);
+            } else if (hasExplicitKimodo || framesAreNestedNumbers) {
+              const seq = parseKimodoJson(obj, baseName);
+              clip = retargetSkeletonToMotionClip(seq, manifestRef.current);
+            } else if (isArkit) {
+              clip = parseArkitJson(obj, baseName);
+            } else {
+              throw new Error(
+                `未识别的 JSON 动作文件（支持 .motion3.json / Kimodo JSON / Audio2Face ARKit-52 JSON）: ${file.name}`
+              );
+            }
+          }
+
+          importedClips.push(clip);
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      if (importedClips.length > 0) {
+        registerAndPlayCustomClips(importedClips);
+      }
+
+      const firstFmt = importedClips[0]?.sourceFormat?.toUpperCase();
+      return {
+        imported: importedClips.length,
+        label: firstFmt,
+        error: importedClips.length === 0 ? lastErr : undefined,
+      };
+    },
+    [registerAndPlayCustomClips]
+  );
+
+  const handleLoadAiSample = useCallback(
+    async (kind: 'bvh' | 'arkit') => {
+      try {
+        if (kind === 'bvh') {
+          const res = await fetch('./samples/kimodo_upper_wave.bvh', { cache: 'no-cache' });
+          if (!res.ok) throw new Error(`加载 BVH 示例失败 (HTTP ${res.status})`);
+          const text = await res.text();
+          if (text.trimStart().startsWith('<')) {
+            throw new Error('未找到 BVH 示例文件 (./samples/kimodo_upper_wave.bvh)');
+          }
+          const seq = parseBvh(text, 'BVH 挥手示例');
+          const clip = retargetSkeletonToMotionClip(seq, manifestRef.current);
+          registerAndPlayCustomClips([clip]);
+          return { ok: true, label: clip.nameZh };
+        }
+
+        const res = await fetch('./samples/audio2face_arkit52_greeting.csv', {
+          cache: 'no-cache',
+        });
+        if (!res.ok) throw new Error(`加载 ARKit 示例失败 (HTTP ${res.status})`);
+        const text = await res.text();
+        if (text.trimStart().startsWith('<')) {
+          throw new Error('未找到 ARKit 示例文件 (./samples/audio2face_arkit52_greeting.csv)');
+        }
+        const clip = parseAudio2FaceCsv(text, 'ARKit 问候示例');
+        registerAndPlayCustomClips([clip]);
+        return { ok: true, label: clip.nameZh };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [registerAndPlayCustomClips]
+  );
 
   const handleReset = useCallback(() => {
     const def = createDefaultParams();
@@ -1760,7 +1882,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Built-in & Imported Cubism Motions + Sequence Queue */}
+              {/* Built-in & Imported Cubism / AI Motions + Sequence Queue */}
               <MotionPanel
                 motions={allMotions}
                 playback={motionState}
@@ -1773,7 +1895,8 @@ export default function App() {
                 onAddToQueue={handleAddToQueue}
                 onRemoveFromQueue={handleRemoveFromQueue}
                 onClearQueue={handleClearQueue}
-                onImportMotion3Files={handleImportMotion3Files}
+                onImportMotionFiles={handleImportMotionFiles}
+                onLoadAiSample={handleLoadAiSample}
               />
 
               {/* AIUEO Mouth */}

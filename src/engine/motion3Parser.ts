@@ -322,5 +322,6 @@ export function parseMotion3Json(rawData: unknown, fileName = 'imported.motion3.
     fadeOut: defaultFadeOut,
     tracks,
     source: 'motion3',
+    sourceFormat: 'motion3',
   };
 }
