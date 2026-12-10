@@ -8,6 +8,8 @@ interface SwissSliderProps {
   disabled?: boolean;
   onChange: (value: number) => void;
   onDoubleClick?: () => void;
+  onDragStart?: () => void;
+  onDragEnd?: () => void;
 }
 
 /**
@@ -22,6 +24,8 @@ export function SwissSlider({
   disabled = false,
   onChange,
   onDoubleClick,
+  onDragStart,
+  onDragEnd,
 }: SwissSliderProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
@@ -71,6 +75,7 @@ export function SwissSlider({
         if (disabled) return;
         draggingRef.current = true;
         e.currentTarget.setPointerCapture(e.pointerId);
+        onDragStart?.();
         clampAndSnap(e.clientX);
       }}
       onPointerMove={(e) => {
@@ -80,7 +85,18 @@ export function SwissSlider({
       onPointerUp={(e) => {
         if (!draggingRef.current) return;
         draggingRef.current = false;
-        e.currentTarget.releasePointerCapture(e.pointerId);
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+        onDragEnd?.();
+      }}
+      onPointerCancel={(e) => {
+        if (!draggingRef.current) return;
+        draggingRef.current = false;
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+        onDragEnd?.();
       }}
       className={`relative w-full h-6 flex items-center select-none touch-none ${
         disabled ? 'opacity-45 cursor-default' : 'cursor-pointer group'

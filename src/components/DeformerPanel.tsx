@@ -1,30 +1,81 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type DragEvent } from 'react';
 import type {
+  ArtMeshNode,
   DeformerNode,
   DeformerTree,
+  MeshParamBinding,
   RotationKeyform,
 } from '../types/deformerTree';
-import type { Live2DPartMeta, ParamValues } from '../types/live2d';
+import {
+  PARAM_DEFINITIONS,
+  type Live2DPartMeta,
+  type ParamId,
+  type ParamValues,
+} from '../types/live2d';
+import { isDescendantDeformer } from '../utils/deformerOps';
 import {
   enumerateBindingKeyforms,
   findMatchingKeyformIndex,
   getParamShortLabel,
 } from '../utils/keyformHelpers';
+import type { DeformerSelection, MeshBrushConfig } from './Live2DStage';
 import { SwissSlider } from './SwissSlider';
+
+export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
 interface DeformerPanelProps {
   tree: DeformerTree | null;
   parts: Live2DPartMeta[];
   params: ParamValues;
-  selectedDeformerId: string | null;
+  selection: DeformerSelection | null;
   selectedBindingIndex: number;
   selectedKeyformIndex: number;
+  selectedMeshBindingIndex: number;
+  selectedMeshKeyformIndex: number;
+  brushConfig: MeshBrushConfig;
   showOverlay: boolean;
   treeVersion: number;
-  onSelectDeformer: (id: string) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+  isDeformerDirty: boolean;
+  saveStatus: SaveStatus;
+  saveMessage: string;
+  onDismissSaveMessage: () => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onSaveToDisk: () => void;
+  onSelect: (selection: DeformerSelection) => void;
   onSelectBinding: (index: number) => void;
-  onSelectKeyform: (bindingIndex: number, keyformIndex: number, paramPatch: Partial<ParamValues>) => void;
+  onSelectKeyform: (
+    bindingIndex: number,
+    keyformIndex: number,
+    paramPatch: Partial<ParamValues>
+  ) => void;
+  onSelectMeshBinding: (bindingIndex: number) => void;
+  onSelectMeshKeyform: (
+    bindingIndex: number,
+    keyformIndex: number,
+    paramPatch: Partial<ParamValues>
+  ) => void;
+  onEnsureMeshSculptBinding: (partId: string, paramIds: ParamId[]) => void;
+  onResetMeshKeyform: (partId: string, bindingIndex: number, keyformIndex: number) => void;
+  onBrushConfigChange: (patch: Partial<MeshBrushConfig>) => void;
   onToggleOverlay: () => void;
+  onCreateDeformer: (opts: {
+    type: 'rotation' | 'warp';
+    parentId: string | null;
+    nameZh: string;
+    paramId?: ParamId;
+  }) => void;
+  onDeleteDeformer: (deformerId: string) => void;
+  onReparentDeformer: (deformerId: string, newParentId: string | null) => void;
+  onReparentArtMesh: (partId: string, newParentDeformerId: string | null) => void;
+  onAddDeformerBinding: (deformerId: string, paramIds: ParamId[]) => void;
+  onRemoveDeformerBinding: (deformerId: string, bindingIndex: number) => void;
+  onBeginGestureUndo: () => void;
+  onEndGestureUndo: () => void;
   onUpdateRotationKeyform: (
     deformerId: string,
     bindingIndex: number,
@@ -46,26 +97,79 @@ interface DeformerPanelProps {
   onExportRigJson: () => void;
 }
 
-interface TreeRow {
-  node: DeformerNode;
-  depth: number;
-  hasChildren: boolean;
-  directMeshCount: number;
+type UnifiedTreeRow =
+  | {
+      kind: 'deformer';
+      node: DeformerNode;
+      depth: number;
+      hasChildren: boolean;
+      directMeshCount: number;
+    }
+  | {
+      kind: 'mesh';
+      mesh: ArtMeshNode;
+      partMeta: Live2DPartMeta | undefined;
+      depth: number;
+    };
+
+type DragPayload =
+  | { kind: 'deformer'; id: string }
+  | { kind: 'mesh'; partId: string };
+
+type DropTarget = { kind: 'root' } | { kind: 'deformer'; id: string } | null;
+
+function isFullMeshSculptBinding(binding: MeshParamBinding, vertCount: number): boolean {
+  if (binding.gridCols !== undefined || binding.gridRows !== undefined) return false;
+  if (binding.keyforms.length === 0) return false;
+  return binding.keyforms.every(
+    (kf) =>
+      Array.isArray(kf.dx) &&
+      kf.dx.length === vertCount &&
+      Array.isArray(kf.dy) &&
+      kf.dy.length === vertCount
+  );
 }
 
 export function DeformerPanel({
   tree,
   parts,
   params,
-  selectedDeformerId,
+  selection,
   selectedBindingIndex,
   selectedKeyformIndex,
+  selectedMeshBindingIndex,
+  selectedMeshKeyformIndex,
+  brushConfig,
   showOverlay,
   treeVersion,
-  onSelectDeformer,
+  canUndo,
+  canRedo,
+  undoCount,
+  redoCount,
+  isDeformerDirty,
+  saveStatus,
+  saveMessage,
+  onDismissSaveMessage,
+  onUndo,
+  onRedo,
+  onSaveToDisk,
+  onSelect,
   onSelectBinding,
   onSelectKeyform,
+  onSelectMeshBinding,
+  onSelectMeshKeyform,
+  onEnsureMeshSculptBinding,
+  onResetMeshKeyform,
+  onBrushConfigChange,
   onToggleOverlay,
+  onCreateDeformer,
+  onDeleteDeformer,
+  onReparentDeformer,
+  onReparentArtMesh,
+  onAddDeformerBinding,
+  onRemoveDeformerBinding,
+  onBeginGestureUndo,
+  onEndGestureUndo,
   onUpdateRotationKeyform,
   onScaleWarpKeyform,
   onResetCurrentKeyform,
@@ -74,6 +178,25 @@ export function DeformerPanel({
 }: DeformerPanelProps) {
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
+  const [showArtMeshes, setShowArtMeshes] = useState(true);
+
+  // Quick-create deformer inline strip state
+  const [createMode, setCreateMode] = useState<'rotation' | 'warp' | null>(null);
+  const [createName, setCreateName] = useState('');
+  const [createParamId, setCreateParamId] = useState<ParamId | ''>('');
+
+  // Inline "+ 添加参数绑定" state for deformer inspector
+  const [showAddBindingPicker, setShowAddBindingPicker] = useState(false);
+  const [addBindingParam1, setAddBindingParam1] = useState<ParamId>('ParamAngleX');
+  const [addBindingParam2, setAddBindingParam2] = useState<ParamId | ''>('');
+
+  // Inline "+ 绑定参数形态" state for ArtMesh sculpt inspector
+  const [showMeshBindingPicker, setShowMeshBindingPicker] = useState(false);
+  const [meshBindingParam, setMeshBindingParam] = useState<ParamId>('ParamAngleX');
+
+  // Drag-and-drop state
+  const [dragPayload, setDragPayload] = useState<DragPayload | null>(null);
+  const [dropTarget, setDropTarget] = useState<DropTarget>(null);
 
   const partMetaMap = useMemo(() => {
     const map = new Map<string, Live2DPartMeta>();
@@ -82,14 +205,23 @@ export function DeformerPanel({
   }, [parts]);
 
   // Build parent -> children adjacency and direct bound ArtMesh lookup
-  const { childrenMap, directMeshMap, nodeMap, roots } = useMemo(() => {
+  const { childrenMap, directMeshMap, rootMeshes, nodeMap, meshNodeMap, roots } = useMemo(() => {
     const cMap = new Map<string, DeformerNode[]>();
-    const mMap = new Map<string, string[]>();
+    const mMap = new Map<string, ArtMeshNode[]>();
+    const rMeshes: ArtMeshNode[] = [];
     const nMap = new Map<string, DeformerNode>();
+    const amMap = new Map<string, ArtMeshNode>();
     const rootNodes: DeformerNode[] = [];
 
     if (!tree) {
-      return { childrenMap: cMap, directMeshMap: mMap, nodeMap: nMap, roots: rootNodes };
+      return {
+        childrenMap: cMap,
+        directMeshMap: mMap,
+        rootMeshes: rMeshes,
+        nodeMap: nMap,
+        meshNodeMap: amMap,
+        roots: rootNodes,
+      };
     }
 
     for (const d of tree.deformers) {
@@ -105,62 +237,137 @@ export function DeformerPanel({
       }
     }
     for (const am of tree.artMeshes) {
-      if (am.parentDeformerId) {
+      amMap.set(am.partId, am);
+      if (am.parentDeformerId && nMap.has(am.parentDeformerId)) {
         const arr = mMap.get(am.parentDeformerId);
-        if (arr) arr.push(am.partId);
-        else mMap.set(am.parentDeformerId, [am.partId]);
+        if (arr) arr.push(am);
+        else mMap.set(am.parentDeformerId, [am]);
+      } else {
+        rMeshes.push(am);
       }
     }
 
-    return { childrenMap: cMap, directMeshMap: mMap, nodeMap: nMap, roots: rootNodes };
-  }, [tree]);
+    return {
+      childrenMap: cMap,
+      directMeshMap: mMap,
+      rootMeshes: rMeshes,
+      nodeMap: nMap,
+      meshNodeMap: amMap,
+      roots: rootNodes,
+    };
+  }, [tree, treeVersion]);
 
-  // Flatten visible hierarchy rows respecting collapse state & search filter
-  const visibleRows = useMemo<TreeRow[]>(() => {
+  // Flatten visible unified hierarchy rows respecting collapse state, search filter & showArtMeshes
+  const visibleRows = useMemo<UnifiedTreeRow[]>(() => {
     if (!tree) return [];
     const q = searchQuery.trim().toLowerCase();
     if (q) {
-      return tree.deformers
-        .filter((d) => {
-          const zh = (d.nameZh ?? '').toLowerCase();
-          return d.id.toLowerCase().includes(q) || d.name.toLowerCase().includes(q) || zh.includes(q);
-        })
-        .map((d) => ({
-          node: d,
-          depth: 0,
-          hasChildren: (childrenMap.get(d.id)?.length ?? 0) > 0,
-          directMeshCount: directMeshMap.get(d.id)?.length ?? 0,
-        }));
+      const rows: UnifiedTreeRow[] = [];
+      for (const d of tree.deformers) {
+        const zh = (d.nameZh ?? '').toLowerCase();
+        if (d.id.toLowerCase().includes(q) || d.name.toLowerCase().includes(q) || zh.includes(q)) {
+          const directMeshes = directMeshMap.get(d.id) ?? [];
+          rows.push({
+            kind: 'deformer',
+            node: d,
+            depth: 0,
+            hasChildren: (childrenMap.get(d.id)?.length ?? 0) > 0 || (showArtMeshes && directMeshes.length > 0),
+            directMeshCount: directMeshes.length,
+          });
+        }
+      }
+      if (showArtMeshes) {
+        for (const am of tree.artMeshes) {
+          const pm = partMetaMap.get(am.partId);
+          const zh = (pm?.nameZh ?? '').toLowerCase();
+          if (am.partId.toLowerCase().includes(q) || zh.includes(q)) {
+            rows.push({
+              kind: 'mesh',
+              mesh: am,
+              partMeta: pm,
+              depth: 0,
+            });
+          }
+        }
+      }
+      return rows;
     }
 
-    const rows: TreeRow[] = [];
+    const rows: UnifiedTreeRow[] = [];
     const visited = new Set<string>();
     const walk = (node: DeformerNode, depth: number) => {
       if (visited.has(node.id)) return;
       visited.add(node.id);
       const kids = childrenMap.get(node.id) ?? [];
+      const meshes = directMeshMap.get(node.id) ?? [];
+      const hasChildren = kids.length > 0 || (showArtMeshes && meshes.length > 0);
       rows.push({
+        kind: 'deformer',
         node,
         depth,
-        hasChildren: kids.length > 0,
-        directMeshCount: directMeshMap.get(node.id)?.length ?? 0,
+        hasChildren,
+        directMeshCount: meshes.length,
       });
       if (!collapsedIds[node.id]) {
         for (const child of kids) {
           walk(child, depth + 1);
         }
+        if (showArtMeshes) {
+          for (const am of meshes) {
+            rows.push({
+              kind: 'mesh',
+              mesh: am,
+              partMeta: partMetaMap.get(am.partId),
+              depth: depth + 1,
+            });
+          }
+        }
       }
     };
     for (const r of roots) walk(r, 0);
+    if (showArtMeshes) {
+      for (const am of rootMeshes) {
+        rows.push({
+          kind: 'mesh',
+          mesh: am,
+          partMeta: partMetaMap.get(am.partId),
+          depth: 0,
+        });
+      }
+    }
     return rows;
-  }, [tree, searchQuery, childrenMap, directMeshMap, roots, collapsedIds]);
+  }, [
+    tree,
+    treeVersion,
+    searchQuery,
+    showArtMeshes,
+    childrenMap,
+    directMeshMap,
+    rootMeshes,
+    roots,
+    collapsedIds,
+    partMetaMap,
+  ]);
+
+  const selectedDeformerId = selection?.kind === 'deformer' ? selection.id : null;
+  const selectedMeshPartId = selection?.kind === 'mesh' ? selection.partId : null;
 
   const selectedNode = useMemo(
     () => (selectedDeformerId ? nodeMap.get(selectedDeformerId) ?? null : null),
     [selectedDeformerId, nodeMap, treeVersion]
   );
 
-  // Clamp selected binding index when node changes
+  const selectedMeshNode = useMemo(
+    () => (selectedMeshPartId ? meshNodeMap.get(selectedMeshPartId) ?? null : null),
+    [selectedMeshPartId, meshNodeMap, treeVersion]
+  );
+
+  const selectedPartMeta = useMemo(
+    () => (selectedMeshPartId ? partMetaMap.get(selectedMeshPartId) ?? null : null),
+    [selectedMeshPartId, partMetaMap]
+  );
+
+  // Deformer inspector active binding & keyform state
   const safeBindingIndex = useMemo(() => {
     if (!selectedNode || selectedNode.bindings.length === 0) return 0;
     return Math.max(0, Math.min(selectedNode.bindings.length - 1, selectedBindingIndex));
@@ -186,11 +393,64 @@ export function DeformerPanel({
     return Math.max(0, Math.min(keyformEntries.length - 1, selectedKeyformIndex));
   }, [keyformEntries.length, exactMatchedKfIdx, selectedKeyformIndex]);
 
-  // Expand ancestor path whenever selectedDeformerId changes programmatically
+  // ArtMesh sculpt inspector bindings & keyform state
+  const meshVertDims = useMemo(() => {
+    if (!selectedPartMeta) return { cols: 2, rows: 2, vertCount: 9 };
+    const cols = Math.max(2, selectedPartMeta.meshCols);
+    const rows = Math.max(2, selectedPartMeta.meshRows);
+    return { cols, rows, vertCount: (cols + 1) * (rows + 1) };
+  }, [selectedPartMeta]);
+
+  const meshSculptBindings = useMemo(() => {
+    if (!selectedMeshNode) return [];
+    const list: { bindingIndex: number; binding: MeshParamBinding }[] = [];
+    for (let i = 0; i < selectedMeshNode.bindings.length; i++) {
+      const b = selectedMeshNode.bindings[i];
+      if (isFullMeshSculptBinding(b, meshVertDims.vertCount)) {
+        list.push({ bindingIndex: i, binding: b });
+      }
+    }
+    return list;
+  }, [selectedMeshNode, meshVertDims.vertCount, treeVersion]);
+
+  const activeMeshSculptEntry = useMemo(() => {
+    const exact = meshSculptBindings.find((e) => e.bindingIndex === selectedMeshBindingIndex);
+    return exact ?? meshSculptBindings[0] ?? null;
+  }, [meshSculptBindings, selectedMeshBindingIndex]);
+
+  const meshKeyformEntries = useMemo(() => {
+    if (!activeMeshSculptEntry) return [];
+    return enumerateBindingKeyforms(
+      activeMeshSculptEntry.binding.paramIds,
+      activeMeshSculptEntry.binding.keyValues
+    );
+  }, [activeMeshSculptEntry]);
+
+  const exactMatchedMeshKfIdx = useMemo(() => {
+    if (!activeMeshSculptEntry) return null;
+    return findMatchingKeyformIndex(
+      activeMeshSculptEntry.binding.paramIds,
+      activeMeshSculptEntry.binding.keyValues,
+      params
+    );
+  }, [activeMeshSculptEntry, params]);
+
+  const safeMeshKeyformIndex = useMemo(() => {
+    if (meshKeyformEntries.length === 0) return 0;
+    if (exactMatchedMeshKfIdx !== null && exactMatchedMeshKfIdx < meshKeyformEntries.length) {
+      return exactMatchedMeshKfIdx;
+    }
+    return Math.max(0, Math.min(meshKeyformEntries.length - 1, selectedMeshKeyformIndex));
+  }, [meshKeyformEntries.length, exactMatchedMeshKfIdx, selectedMeshKeyformIndex]);
+
+  // Expand ancestor path whenever selection changes programmatically
   useEffect(() => {
-    if (!selectedDeformerId) return;
+    if (!selection) return;
+    let cur: string | null =
+      selection.kind === 'deformer'
+        ? nodeMap.get(selection.id)?.parentId ?? null
+        : meshNodeMap.get(selection.partId)?.parentDeformerId ?? null;
     const toExpand: string[] = [];
-    let cur = nodeMap.get(selectedDeformerId)?.parentId ?? null;
     const seen = new Set<string>();
     while (cur && !seen.has(cur)) {
       seen.add(cur);
@@ -210,7 +470,119 @@ export function DeformerPanel({
         return changed ? next : prev;
       });
     }
-  }, [selectedDeformerId, nodeMap]);
+  }, [selection, nodeMap, meshNodeMap]);
+
+  // Valid parent deformer choices for selected deformer dropdown (excludes self & descendants)
+  const validDeformerParents = useMemo(() => {
+    if (!tree || !selectedNode) return [];
+    return tree.deformers.filter(
+      (d) => d.id !== selectedNode.id && !isDescendantDeformer(tree, d.id, selectedNode.id)
+    );
+  }, [tree, selectedNode, treeVersion]);
+
+  // Drag-and-drop validation helper
+  const canDropOnDeformer = (payload: DragPayload | null, targetDeformerId: string): boolean => {
+    if (!payload || !tree) return false;
+    if (payload.kind === 'deformer') {
+      if (payload.id === targetDeformerId) return false;
+      const src = nodeMap.get(payload.id);
+      if (src?.parentId === targetDeformerId) return false;
+      if (isDescendantDeformer(tree, targetDeformerId, payload.id)) return false;
+      return true;
+    }
+    const mesh = meshNodeMap.get(payload.partId);
+    return mesh?.parentDeformerId !== targetDeformerId;
+  };
+
+  const canDropOnRoot = (payload: DragPayload | null): boolean => {
+    if (!payload) return false;
+    if (payload.kind === 'deformer') {
+      return (nodeMap.get(payload.id)?.parentId ?? null) !== null;
+    }
+    return (meshNodeMap.get(payload.partId)?.parentDeformerId ?? null) !== null;
+  };
+
+  const handleDragStartDeformer = (id: string, e: DragEvent) => {
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', `deformer:${id}`);
+    setDragPayload({ kind: 'deformer', id });
+  };
+
+  const handleDragStartMesh = (partId: string, e: DragEvent) => {
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', `mesh:${partId}`);
+    setDragPayload({ kind: 'mesh', partId });
+  };
+
+  const handleDragEnd = () => {
+    setDragPayload(null);
+    setDropTarget(null);
+  };
+
+  const handleRootDragOver = (e: DragEvent) => {
+    if (!canDropOnRoot(dragPayload)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (dropTarget?.kind !== 'root') setDropTarget({ kind: 'root' });
+  };
+
+  const handleRootDrop = (e: DragEvent) => {
+    e.preventDefault();
+    if (dragPayload && canDropOnRoot(dragPayload)) {
+      if (dragPayload.kind === 'deformer') onReparentDeformer(dragPayload.id, null);
+      else onReparentArtMesh(dragPayload.partId, null);
+    }
+    setDragPayload(null);
+    setDropTarget(null);
+  };
+
+  const handleDeformerDragOver = (targetId: string, e: DragEvent) => {
+    if (!canDropOnDeformer(dragPayload, targetId)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (dropTarget?.kind !== 'deformer' || dropTarget.id !== targetId) {
+      setDropTarget({ kind: 'deformer', id: targetId });
+    }
+  };
+
+  const handleDeformerDrop = (targetId: string, e: DragEvent) => {
+    e.preventDefault();
+    if (dragPayload && canDropOnDeformer(dragPayload, targetId)) {
+      if (dragPayload.kind === 'deformer') onReparentDeformer(dragPayload.id, targetId);
+      else onReparentArtMesh(dragPayload.partId, targetId);
+    }
+    setDragPayload(null);
+    setDropTarget(null);
+  };
+
+  const openCreateStrip = (type: 'rotation' | 'warp') => {
+    if (createMode === type) {
+      setCreateMode(null);
+      return;
+    }
+    setCreateMode(type);
+    setCreateName(type === 'rotation' ? '自定义旋转' : '自定义曲面');
+    setCreateParamId('');
+  };
+
+  const submitCreateDeformer = () => {
+    if (!createMode) return;
+    const parentId =
+      selection?.kind === 'deformer'
+        ? selection.id
+        : selection?.kind === 'mesh'
+          ? (meshNodeMap.get(selection.partId)?.parentDeformerId ?? null)
+          : null;
+    onCreateDeformer({
+      type: createMode,
+      parentId,
+      nameZh: createName.trim() || (createMode === 'rotation' ? '自定义旋转' : '自定义曲面'),
+      paramId: createParamId || undefined,
+    });
+    setCreateMode(null);
+    setCreateName('');
+    setCreateParamId('');
+  };
 
   if (!tree) {
     return (
@@ -240,140 +612,412 @@ export function DeformerPanel({
     onUpdateRotationKeyform(selectedNode.id, safeBindingIndex, safeKeyformIndex, patch);
   };
 
+  const createParentLabel =
+    selection?.kind === 'deformer'
+      ? (nodeMap.get(selection.id)?.nameZh || selection.id)
+      : selection?.kind === 'mesh' && meshNodeMap.get(selection.partId)?.parentDeformerId
+        ? (nodeMap.get(meshNodeMap.get(selection.partId)!.parentDeformerId!)?.nameZh ||
+          meshNodeMap.get(selection.partId)!.parentDeformerId!)
+        : '根级';
+
   return (
     <div className="flex-1 flex flex-col min-h-0">
-      {/* Top Bar: Overlay Toggle + Quick Filter */}
-      <div className="px-3.5 py-2.5 border-b border-[var(--line)] space-y-2 shrink-0">
-        <div className="flex items-center justify-between text-[12px]">
-          <span className="text-[var(--ink)] font-medium">显示变形器网格</span>
+      {/* TOP COMPACT ACTION BAR: Undo/Redo, Quick Create, Save to Disk + Export JSON */}
+      <div className="px-3 py-2 border-b border-[var(--line)] space-y-1.5 shrink-0 bg-paper">
+        {/* Row 1: Undo / Redo + Quick Create */}
+        <div className="grid grid-cols-4 gap-1">
           <button
+            type="button"
+            disabled={!canUndo}
+            onClick={onUndo}
+            title={`撤销 (Ctrl/Cmd+Z)${undoCount > 0 ? ` · ${undoCount} 步` : ''}`}
+            className={`h-7 px-1 border text-[11px] transition-colors flex items-center justify-center gap-0.5 ${
+              canUndo
+                ? 'border-[var(--line)] hover:border-[var(--ink)] bg-paper hover:bg-[var(--soft)] text-[var(--ink)] cursor-pointer'
+                : 'border-[var(--line)]/60 bg-[var(--soft)]/50 text-[var(--muted)] cursor-not-allowed'
+            }`}
+          >
+            <span>↶</span>
+            <span>撤销</span>
+          </button>
+          <button
+            type="button"
+            disabled={!canRedo}
+            onClick={onRedo}
+            title={`重做 (Ctrl/Cmd+Shift+Z)${redoCount > 0 ? ` · ${redoCount} 步` : ''}`}
+            className={`h-7 px-1 border text-[11px] transition-colors flex items-center justify-center gap-0.5 ${
+              canRedo
+                ? 'border-[var(--line)] hover:border-[var(--ink)] bg-paper hover:bg-[var(--soft)] text-[var(--ink)] cursor-pointer'
+                : 'border-[var(--line)]/60 bg-[var(--soft)]/50 text-[var(--muted)] cursor-not-allowed'
+            }`}
+          >
+            <span>↷</span>
+            <span>重做</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openCreateStrip('rotation')}
+            title="新建旋转变形器"
+            className={`h-7 px-1 border text-[11px] cursor-pointer transition-colors ${
+              createMode === 'rotation'
+                ? 'border-[var(--ink)] bg-[var(--ink)] text-white font-medium'
+                : 'border-[var(--line)] hover:border-[var(--ink)] bg-paper hover:bg-[var(--soft)] text-[var(--ink)]'
+            }`}
+          >
+            + 旋转
+          </button>
+          <button
+            type="button"
+            onClick={() => openCreateStrip('warp')}
+            title="新建曲面变形器"
+            className={`h-7 px-1 border text-[11px] cursor-pointer transition-colors ${
+              createMode === 'warp'
+                ? 'border-[var(--ink)] bg-[var(--ink)] text-white font-medium'
+                : 'border-[var(--line)] hover:border-[var(--ink)] bg-paper hover:bg-[var(--soft)] text-[var(--ink)]'
+            }`}
+          >
+            + 曲面
+          </button>
+        </div>
+
+        {/* Row 2: Save to Disk CTA + Export JSON */}
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            disabled={saveStatus === 'saving'}
+            onClick={onSaveToDisk}
+            className={`flex-1 h-7 px-2 bg-[var(--ink)] text-white text-[11px] font-medium transition-opacity flex items-center justify-center gap-1.5 ${
+              saveStatus === 'saving' ? 'opacity-65 cursor-wait' : 'hover:opacity-85 cursor-pointer'
+            }`}
+          >
+            {isDeformerDirty && saveStatus !== 'saving' && (
+              <span
+                className="w-1.5 h-1.5 bg-white inline-block shrink-0"
+                title="有未保存的修改"
+              />
+            )}
+            <span>{saveStatus === 'saving' ? '保存中...' : '保存到磁盘'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onExportRigJson}
+            className="h-7 px-2 border border-[var(--line)] hover:border-[var(--ink)] bg-paper hover:bg-[var(--soft)] text-[11px] text-[var(--ink)] cursor-pointer transition-colors shrink-0"
+            title="下载完整 rig.json"
+          >
+            导出 JSON
+          </button>
+        </div>
+
+        {/* Save Feedback Banner */}
+        {saveMessage && (saveStatus === 'saved' || saveStatus === 'error') && (
+          <div
+            className={`px-2 py-1.5 border text-[10px] leading-snug flex items-start justify-between gap-1.5 ${
+              saveStatus === 'saved'
+                ? 'border-[var(--ink)] bg-[var(--soft)] text-[var(--ink)]'
+                : 'border-[var(--ink)] bg-[var(--ink)] text-white'
+            }`}
+          >
+            <span>{saveMessage}</span>
+            <button
+              type="button"
+              onClick={onDismissSaveMessage}
+              className="shrink-0 opacity-75 hover:opacity-100 cursor-pointer leading-none px-0.5"
+              aria-label="关闭提示"
+            >
+              ×
+            </button>
+          </div>
+        )}
+
+        {/* Compact Inline Create Deformer Strip */}
+        {createMode && (
+          <div className="border border-[var(--ink)] bg-[var(--soft)] p-2 space-y-1.5">
+            <div className="flex items-center justify-between text-[10px] text-[var(--grey)]">
+              <span className="font-bold text-[var(--ink)]">
+                {createMode === 'rotation' ? '↻ 新建旋转变形器' : '⊞ 新建曲面变形器'}
+              </span>
+              <span className="truncate max-w-[110px]" title={`父级：${createParentLabel}`}>
+                父级：{createParentLabel}
+              </span>
+            </div>
+            <input
+              type="text"
+              value={createName}
+              onChange={(e) => setCreateName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') submitCreateDeformer();
+                if (e.key === 'Escape') setCreateMode(null);
+              }}
+              placeholder="输入变形器名称..."
+              className="w-full h-7 px-2 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[11px]"
+              autoFocus
+            />
+            <select
+              value={createParamId}
+              onChange={(e) => setCreateParamId(e.target.value as ParamId | '')}
+              className="w-full h-7 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[11px] text-[var(--ink)]"
+            >
+              <option value="">初始绑定：无（静态形态）</option>
+              {PARAM_DEFINITIONS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  绑定：{p.labelZh} ({p.id})
+                </option>
+              ))}
+            </select>
+            <div className="grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                onClick={submitCreateDeformer}
+                className="h-6 bg-[var(--ink)] text-white text-[11px] font-medium hover:opacity-85 cursor-pointer"
+              >
+                创建
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreateMode(null)}
+                className="h-6 border border-[var(--line)] hover:border-[var(--ink)] bg-paper text-[11px] text-[var(--grey)] hover:text-[var(--ink)] cursor-pointer"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Row 3: Search + Overlay Toggle + Show ArtMeshes Filter */}
+        <div className="flex items-center gap-1 pt-0.5">
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索变形器或部件..."
+            className="flex-1 min-w-0 h-6 px-2 bg-[var(--soft)] border border-[var(--line)] focus:border-[var(--ink)] focus:bg-paper focus:outline-none text-[11px]"
+          />
+          <button
+            type="button"
+            onClick={() => setShowArtMeshes((v) => !v)}
+            title="在层级树中显示/隐藏 ArtMesh 部件"
+            className={`px-1.5 h-6 border text-[10px] cursor-pointer transition-colors shrink-0 ${
+              showArtMeshes
+                ? 'border-[var(--ink)] bg-[var(--ink)] text-white'
+                : 'border-[var(--line)] bg-paper text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
+            }`}
+          >
+            显示部件
+          </button>
+          <button
+            type="button"
             onClick={onToggleOverlay}
-            className={`px-2.5 h-6 border text-[11px] cursor-pointer transition-colors ${
+            title="显示/隐藏画布交互网格"
+            className={`px-1.5 h-6 border text-[10px] cursor-pointer transition-colors shrink-0 ${
               showOverlay
                 ? 'border-[var(--ink)] bg-[var(--ink)] text-white'
                 : 'border-[var(--line)] bg-paper text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
             }`}
           >
-            {showOverlay ? '已开启' : '已关闭'}
+            网格
           </button>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="搜索变形器 ID 或名称..."
-            className="flex-1 min-w-0 h-7 px-2 bg-[var(--soft)] border border-[var(--line)] focus:border-[var(--ink)] focus:bg-paper focus:outline-none text-[11px]"
-          />
-          <span className="num text-[10px] text-[var(--muted)] shrink-0">
-            {tree.deformers.length} 节点
-          </span>
         </div>
       </div>
 
-      {/* Upper Half: Collapsible Deformer Tree Browser */}
-      <div className="h-[38%] min-h-[140px] max-h-[260px] overflow-y-auto border-b border-[var(--line)] divide-y divide-[var(--line)]/60 shrink-0">
-        {visibleRows.map(({ node, depth, hasChildren, directMeshCount }) => {
-          const isSelected = node.id === selectedDeformerId;
-          const isCollapsed = Boolean(collapsedIds[node.id]);
-          const icon = node.type === 'rotation' ? '↻' : '⊞';
-          return (
-            <div
-              key={node.id}
-              onClick={() => onSelectDeformer(node.id)}
-              style={{ paddingLeft: `${8 + depth * 12}px` }}
-              className={`pr-2.5 py-1.5 flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
-                isSelected
-                  ? 'bg-[var(--ink)] text-white'
-                  : 'bg-paper text-[var(--ink)] hover:bg-[var(--soft)]'
-              }`}
-            >
-              <div className="flex items-center gap-1.5 min-w-0">
-                {hasChildren && !searchQuery.trim() ? (
+      {/* ROOT DROP ZONE */}
+      <div
+        onDragOver={handleRootDragOver}
+        onDragLeave={() => {
+          if (dropTarget?.kind === 'root') setDropTarget(null);
+        }}
+        onDrop={handleRootDrop}
+        className={`px-3 py-1 border-b text-[10px] flex items-center justify-between transition-colors shrink-0 ${
+          dropTarget?.kind === 'root'
+            ? 'border-b-[var(--ink)] bg-[var(--ink)] text-white font-medium'
+            : dragPayload && canDropOnRoot(dragPayload)
+              ? 'border-b-[var(--ink)] bg-[var(--soft)] text-[var(--ink)]'
+              : 'border-b-[var(--line)] bg-[var(--soft)]/40 text-[var(--muted)]'
+        }`}
+      >
+        <span>拖放节点至此设为根级</span>
+        <span className="num">
+          {tree.deformers.length}D · {tree.artMeshes.length}M
+        </span>
+      </div>
+
+      {/* UPPER HALF: UNIFIED DRAG-AND-DROP TREE (Deformers + Child ArtMeshes) */}
+      <div className="h-[34%] min-h-[132px] max-h-[245px] overflow-y-auto border-b border-[var(--line)] divide-y divide-[var(--line)]/50 shrink-0">
+        {visibleRows.map((row) => {
+          if (row.kind === 'deformer') {
+            const { node, depth, hasChildren, directMeshCount } = row;
+            const isSelected = selection?.kind === 'deformer' && selection.id === node.id;
+            const isCollapsed = Boolean(collapsedIds[node.id]);
+            const isDropHighlight = dropTarget?.kind === 'deformer' && dropTarget.id === node.id;
+            const isDragged = dragPayload?.kind === 'deformer' && dragPayload.id === node.id;
+            const icon = node.type === 'rotation' ? '↻' : '⊞';
+            return (
+              <div
+                key={`d-${node.id}`}
+                draggable
+                onDragStart={(e) => handleDragStartDeformer(node.id, e)}
+                onDragEnd={handleDragEnd}
+                onDragOver={(e) => handleDeformerDragOver(node.id, e)}
+                onDragLeave={() => {
+                  if (dropTarget?.kind === 'deformer' && dropTarget.id === node.id) {
+                    setDropTarget(null);
+                  }
+                }}
+                onDrop={(e) => handleDeformerDrop(node.id, e)}
+                onClick={() => onSelect({ kind: 'deformer', id: node.id })}
+                style={{ paddingLeft: `${6 + depth * 11}px` }}
+                className={`group pr-2 py-1 flex items-center justify-between gap-1 cursor-pointer transition-colors ${
+                  isDropHighlight
+                    ? 'bg-[var(--soft)] text-[var(--ink)] outline-2 -outline-offset-2 outline-[var(--ink)]'
+                    : isSelected
+                      ? 'bg-[var(--ink)] text-white'
+                      : 'bg-paper text-[var(--ink)] hover:bg-[var(--soft)]'
+                } ${isDragged ? 'opacity-45' : ''}`}
+              >
+                <div className="flex items-center gap-1 min-w-0">
+                  {hasChildren && !searchQuery.trim() ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setCollapsedIds((prev) => ({ ...prev, [node.id]: !prev[node.id] }));
+                      }}
+                      className={`w-3.5 h-4 shrink-0 flex items-center justify-center text-[10px] cursor-pointer ${
+                        isSelected && !isDropHighlight
+                          ? 'text-white/80 hover:text-white'
+                          : 'text-[var(--grey)] hover:text-[var(--ink)]'
+                      }`}
+                      title={isCollapsed ? '展开子节点' : '收起子节点'}
+                    >
+                      {isCollapsed ? '▸' : '▾'}
+                    </button>
+                  ) : (
+                    <span className="w-3.5 h-4 shrink-0 inline-block" />
+                  )}
+                  <span
+                    className={`text-[11px] shrink-0 leading-none ${
+                      isSelected && !isDropHighlight ? 'text-white' : 'text-[var(--ink)]'
+                    }`}
+                    title={node.type === 'rotation' ? '旋转变形器' : '曲面变形器'}
+                  >
+                    {icon}
+                  </span>
+                  <span className="text-[11px] truncate font-medium">
+                    {node.nameZh || node.name}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  {directMeshCount > 0 && (
+                    <span
+                      className={`num px-1 py-[0.5px] text-[9px] border ${
+                        isSelected && !isDropHighlight
+                          ? 'border-white/40 text-white'
+                          : 'border-[var(--line)] bg-[var(--soft)] text-[var(--grey)]'
+                      }`}
+                      title={`直接绑定 ${directMeshCount} 个 ArtMesh`}
+                    >
+                      {directMeshCount}
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setCollapsedIds((prev) => ({ ...prev, [node.id]: !prev[node.id] }));
+                      onDeleteDeformer(node.id);
                     }}
-                    className={`w-4 h-4 shrink-0 flex items-center justify-center text-[10px] cursor-pointer ${
-                      isSelected ? 'text-white/80 hover:text-white' : 'text-[var(--grey)] hover:text-[var(--ink)]'
+                    title="删除节点，子级自动上移"
+                    aria-label="删除节点，子级自动上移"
+                    className={`w-4 h-4 flex items-center justify-center text-[11px] leading-none cursor-pointer transition-opacity ${
+                      isSelected && !isDropHighlight
+                        ? 'text-white/75 hover:text-white opacity-100'
+                        : 'text-[var(--muted)] hover:text-[var(--ink)] opacity-0 group-hover:opacity-100'
                     }`}
-                    title={isCollapsed ? '展开子节点' : '收起子节点'}
                   >
-                    {isCollapsed ? '▸' : '▾'}
+                    ×
                   </button>
-                ) : (
-                  <span className="w-4 h-4 shrink-0 inline-block" />
-                )}
-                <span
-                  className={`text-[12px] shrink-0 leading-none ${
-                    isSelected ? 'text-white' : 'text-[var(--ink)]'
-                  }`}
-                  title={node.type === 'rotation' ? '旋转变形器' : '曲面变形器'}
-                >
-                  {icon}
-                </span>
-                <span className="text-[11px] truncate font-medium">
-                  {node.nameZh || node.name}
-                </span>
+                </div>
               </div>
+            );
+          }
 
-              <div className="flex items-center gap-1 shrink-0">
-                {directMeshCount > 0 && (
-                  <span
-                    className={`num px-1.5 py-[1px] text-[10px] border ${
-                      isSelected
-                        ? 'border-white/40 text-white'
-                        : 'border-[var(--line)] bg-[var(--soft)] text-[var(--grey)]'
-                    }`}
-                    title={`直接绑定 ${directMeshCount} 个 ArtMesh`}
-                  >
-                    {directMeshCount}
-                  </span>
-                )}
+          // ArtMesh child row
+          const { mesh, partMeta, depth } = row;
+          const isSelected = selection?.kind === 'mesh' && selection.partId === mesh.partId;
+          const isDragged = dragPayload?.kind === 'mesh' && dragPayload.partId === mesh.partId;
+          return (
+            <div
+              key={`m-${mesh.partId}`}
+              draggable
+              onDragStart={(e) => handleDragStartMesh(mesh.partId, e)}
+              onDragEnd={handleDragEnd}
+              onClick={() => onSelect({ kind: 'mesh', partId: mesh.partId })}
+              style={{ paddingLeft: `${10 + depth * 11}px` }}
+              className={`pr-2 py-1 flex items-center justify-between gap-1 cursor-pointer transition-colors ${
+                isSelected
+                  ? 'bg-[var(--ink)] text-white'
+                  : 'bg-paper text-[var(--grey)] hover:bg-[var(--soft)] hover:text-[var(--ink)]'
+              } ${isDragged ? 'opacity-45' : ''}`}
+              title={`ArtMesh: ${mesh.partId}（可拖动至任意变形器）`}
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[10px] shrink-0 leading-none opacity-80">◇</span>
+                <span className="text-[11px] truncate">
+                  {partMeta?.nameZh || mesh.partId}
+                </span>
               </div>
+              <span
+                className={`num text-[9px] shrink-0 ${
+                  isSelected ? 'text-white/75' : 'text-[var(--muted)]'
+                }`}
+              >
+                {partMeta ? `${Math.max(2, partMeta.meshCols)}×${Math.max(2, partMeta.meshRows)}` : 'mesh'}
+              </span>
             </div>
           );
         })}
         {visibleRows.length === 0 && (
-          <div className="p-4 text-[11px] text-[var(--muted)] text-center">无匹配变形器</div>
+          <div className="p-4 text-[11px] text-[var(--muted)] text-center">无匹配节点</div>
         )}
       </div>
 
-      {/* Lower Half: Selected Deformer Inspector & Keyform Editor */}
-      <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 min-h-0">
+      {/* LOWER HALF: SELECTED DEFORMER OR ARTMESH INSPECTOR */}
+      <div className="flex-1 overflow-y-auto p-3 space-y-3 min-h-0">
         {selectedNode ? (
           <>
-            {/* Node Metadata Header */}
-            <div className="border border-[var(--line)] bg-[var(--soft)]/50 p-2.5 space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
+            {/* Deformer Metadata Header */}
+            <div className="border border-[var(--line)] bg-[var(--soft)]/50 p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-1.5">
                 <div className="text-[12px] font-bold text-[var(--ink)] truncate">
                   {selectedNode.type === 'rotation' ? '↻' : '⊞'} {selectedNode.nameZh || selectedNode.name}
                 </div>
                 <span className="px-1.5 py-0.5 border border-[var(--ink)] text-[10px] text-[var(--ink)] shrink-0">
-                  {selectedNode.type === 'rotation' ? '旋转变形器' : '曲面变形器'}
+                  {selectedNode.type === 'rotation' ? '旋转' : '曲面'}
                 </span>
               </div>
-              <div className="text-[10px] text-[var(--grey)] num space-y-0.5">
+
+              <div className="text-[10px] text-[var(--grey)] num space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <span>ID</span>
                   <span className="text-[var(--ink)] font-medium truncate">{selectedNode.id}</span>
                 </div>
+
+                {/* Parent Deformer Dropdown (accessible companion to DnD) */}
                 <div className="flex items-center justify-between gap-2">
-                  <span>父节点</span>
-                  {selectedNode.parentId ? (
-                    <button
-                      type="button"
-                      onClick={() => onSelectDeformer(selectedNode.parentId!)}
-                      className="text-[var(--ink)] underline cursor-pointer truncate"
-                    >
-                      {selectedNode.parentId}
-                    </button>
-                  ) : (
-                    <span className="text-[var(--muted)]">无（根节点）</span>
-                  )}
+                  <span className="shrink-0">父节点</span>
+                  <select
+                    value={selectedNode.parentId ?? ''}
+                    onChange={(e) => onReparentDeformer(selectedNode.id, e.target.value || null)}
+                    className="flex-1 max-w-[170px] h-6 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[10px] text-[var(--ink)]"
+                  >
+                    <option value="">无（根节点）</option>
+                    {validDeformerParents.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.type === 'rotation' ? '↻' : '⊞'} {d.nameZh || d.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
+
                 {selectedNode.type === 'warp' && (
                   <div className="flex items-center justify-between gap-2">
                     <span>网格结构</span>
@@ -385,50 +1029,131 @@ export function DeformerPanel({
                 )}
               </div>
 
-              {/* Bound ArtMesh List */}
-              <div className="pt-1.5 border-t border-[var(--line)]">
-                <div className="text-[10px] text-[var(--grey)] mb-1">
+              <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-[var(--line)]">
+                <span className="text-[10px] text-[var(--grey)]">
                   绑定部件 ({boundMeshes.length})
-                </div>
-                {boundMeshes.length > 0 ? (
-                  <div className="flex flex-wrap gap-1">
-                    {boundMeshes.map((pid) => {
-                      const pm = partMetaMap.get(pid);
-                      return (
-                        <span
-                          key={pid}
-                          className="px-1.5 py-0.5 bg-paper border border-[var(--line)] text-[10px] text-[var(--ink)]"
-                          title={pid}
-                        >
-                          {pm ? pm.nameZh : pid}
-                        </span>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="text-[10px] text-[var(--muted)]">仅驱动子变形器（无直接挂载网格）</div>
-                )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onDeleteDeformer(selectedNode.id)}
+                  title="删除节点，子级自动上移"
+                  className="px-2 h-6 border border-[var(--line)] hover:border-[var(--ink)] bg-paper hover:bg-[var(--ink)] hover:text-white text-[10px] text-[var(--ink)] cursor-pointer transition-colors"
+                >
+                  删除变形器
+                </button>
               </div>
+
+              {boundMeshes.length > 0 ? (
+                <div className="flex flex-wrap gap-1">
+                  {boundMeshes.map((am) => {
+                    const pm = partMetaMap.get(am.partId);
+                    return (
+                      <button
+                        key={am.partId}
+                        type="button"
+                        onClick={() => onSelect({ kind: 'mesh', partId: am.partId })}
+                        className="px-1.5 py-0.5 bg-paper border border-[var(--line)] hover:border-[var(--ink)] text-[10px] text-[var(--ink)] cursor-pointer transition-colors"
+                        title={`点击选择部件 ${am.partId}`}
+                      >
+                        ◇ {pm ? pm.nameZh : am.partId}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-[10px] text-[var(--muted)]">仅驱动子变形器（无直接挂载网格）</div>
+              )}
             </div>
 
-            {/* Parameter Binding Selector */}
-            {selectedNode.bindings.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="flex items-baseline justify-between text-[11px]">
-                  <span className="text-[var(--grey)]">参数绑定 ({selectedNode.bindings.length})</span>
-                  {activeBinding && (
-                    <span className="num text-[10px] text-[var(--muted)] truncate max-w-[155px]">
-                      {activeBinding.paramIds.join(' × ') || '常量'}
-                    </span>
+            {/* Parameter Binding Selector + Add/Remove Binding Controls */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] gap-1">
+                <span className="text-[var(--grey)]">参数绑定 ({selectedNode.bindings.length})</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddBindingPicker((v) => !v)}
+                    className={`px-1.5 h-5 border text-[10px] cursor-pointer transition-colors ${
+                      showAddBindingPicker
+                        ? 'border-[var(--ink)] bg-[var(--ink)] text-white'
+                        : 'border-[var(--line)] hover:border-[var(--ink)] bg-paper text-[var(--ink)]'
+                    }`}
+                  >
+                    + 添加参数绑定
+                  </button>
+                  {selectedNode.bindings.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveDeformerBinding(selectedNode.id, safeBindingIndex)}
+                      className="px-1.5 h-5 border border-[var(--line)] hover:border-[var(--ink)] bg-paper text-[10px] text-[var(--grey)] hover:text-[var(--ink)] cursor-pointer transition-colors"
+                      title="移除当前选中的参数绑定"
+                    >
+                      - 移除绑定
+                    </button>
                   )}
                 </div>
+              </div>
+
+              {showAddBindingPicker && (
+                <div className="border border-[var(--ink)] bg-[var(--soft)] p-2 space-y-1.5">
+                  <div className="text-[10px] font-medium text-[var(--ink)]">添加参数绑定轴</div>
+                  <select
+                    value={addBindingParam1}
+                    onChange={(e) => setAddBindingParam1(e.target.value as ParamId)}
+                    className="w-full h-7 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[11px] text-[var(--ink)]"
+                  >
+                    {PARAM_DEFINITIONS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        主轴：{p.labelZh} ({p.id})
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={addBindingParam2}
+                    onChange={(e) => setAddBindingParam2(e.target.value as ParamId | '')}
+                    className="w-full h-7 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[11px] text-[var(--ink)]"
+                  >
+                    <option value="">第二轴：无（1D 单轴）</option>
+                    {PARAM_DEFINITIONS.filter((p) => p.id !== addBindingParam1).map((p) => (
+                      <option key={p.id} value={p.id}>
+                        2D 联动：{p.labelZh} ({p.id})
+                      </option>
+                    ))}
+                  </select>
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const paramIds: ParamId[] = addBindingParam2
+                          ? [addBindingParam1, addBindingParam2]
+                          : [addBindingParam1];
+                        onAddDeformerBinding(selectedNode.id, paramIds);
+                        setShowAddBindingPicker(false);
+                        setAddBindingParam2('');
+                      }}
+                      className="h-6 bg-[var(--ink)] text-white text-[11px] font-medium hover:opacity-85 cursor-pointer"
+                    >
+                      确认添加
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAddBindingPicker(false)}
+                      className="h-6 border border-[var(--line)] hover:border-[var(--ink)] bg-paper text-[11px] text-[var(--grey)] hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {selectedNode.bindings.length > 0 ? (
                 <div className="flex flex-wrap gap-1">
                   {selectedNode.bindings.map((b, idx) => {
                     const active = idx === safeBindingIndex;
                     const label =
                       b.paramIds.length > 0
                         ? b.paramIds.map(getParamShortLabel).join(' × ')
-                        : b.id;
+                        : '常量形态';
                     return (
                       <button
                         key={b.id}
@@ -439,14 +1164,19 @@ export function DeformerPanel({
                             ? 'border-[var(--ink)] bg-[var(--ink)] text-white font-medium'
                             : 'border-[var(--line)] bg-paper text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
                         }`}
+                        title={b.paramIds.join(' × ') || b.id}
                       >
                         {label}
                       </button>
                     );
                   })}
                 </div>
-              </div>
-            )}
+              ) : (
+                <div className="text-[10px] text-[var(--muted)] border border-[var(--line)] px-2 py-1.5">
+                  当前变形器尚无参数绑定，点击「+ 添加参数绑定」新建
+                </div>
+              )}
+            </div>
 
             {/* Keyform Tick Grid / Pills */}
             {activeBinding && keyformEntries.length > 0 && (
@@ -522,9 +1252,9 @@ export function DeformerPanel({
               </div>
             )}
 
-            {/* RotationDeformer Keyform Sliders */}
+            {/* RotationDeformer Keyform Sliders (with pointer-down undo gesture capture) */}
             {selectedNode.type === 'rotation' && activeRotKf && (
-              <div className="space-y-2.5 pt-2 border-t border-[var(--line)]">
+              <div className="space-y-2 pt-2 border-t border-[var(--line)]">
                 <div className="text-[11px] text-[var(--grey)]">
                   旋转关键帧变换（Keyform #{safeKeyformIndex}）
                 </div>
@@ -554,6 +1284,8 @@ export function DeformerPanel({
                         max={sliderMax}
                         step={field.step}
                         value={rawVal}
+                        onDragStart={onBeginGestureUndo}
+                        onDragEnd={onEndGestureUndo}
                         onChange={(nextVal) => ensureSnappedAndUpdateRotation({ [field.key]: nextVal })}
                         onDoubleClick={() => ensureSnappedAndUpdateRotation({ [field.key]: field.def })}
                       />
@@ -565,8 +1297,8 @@ export function DeformerPanel({
 
             {/* WarpDeformer Live Drag Hint + Quick Scale/Reset */}
             {selectedNode.type === 'warp' && activeBinding && (
-              <div className="space-y-2.5 pt-2 border-t border-[var(--line)]">
-                <div className="border border-[var(--ink)] bg-[var(--soft)] px-2.5 py-2 text-[11px] text-[var(--ink)] leading-relaxed">
+              <div className="space-y-2 pt-2 border-t border-[var(--line)]">
+                <div className="border border-[var(--ink)] bg-[var(--soft)] px-2.5 py-1.5 text-[11px] text-[var(--ink)] leading-relaxed">
                   在画布上直接拖动黑色控制点修改当前 Keyform 顶点形态
                 </div>
                 <div className="grid grid-cols-3 gap-1.5">
@@ -630,27 +1362,301 @@ export function DeformerPanel({
               </div>
             )}
           </>
+        ) : selectedMeshNode ? (
+          <>
+            {/* ArtMesh Metadata Card */}
+            <div className="border border-[var(--line)] bg-[var(--soft)]/50 p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="text-[12px] font-bold text-[var(--ink)] truncate">
+                  ◇ {selectedPartMeta?.nameZh || selectedMeshNode.partId}
+                </div>
+                <span className="px-1.5 py-0.5 border border-[var(--ink)] text-[10px] text-[var(--ink)] shrink-0">
+                  ArtMesh
+                </span>
+              </div>
+
+              <div className="text-[10px] text-[var(--grey)] num space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span>partId</span>
+                  <span className="text-[var(--ink)] font-medium truncate">{selectedMeshNode.partId}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span>网格顶点数</span>
+                  <span className="text-[var(--ink)]">
+                    {meshVertDims.cols} × {meshVertDims.rows} ({meshVertDims.vertCount} 顶点)
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0">父变形器</span>
+                  <select
+                    value={selectedMeshNode.parentDeformerId ?? ''}
+                    onChange={(e) =>
+                      onReparentArtMesh(selectedMeshNode.partId, e.target.value || null)
+                    }
+                    className="flex-1 max-w-[165px] h-6 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[10px] text-[var(--ink)]"
+                  >
+                    <option value="">无（根级）</option>
+                    {tree.deformers.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.type === 'rotation' ? '↻' : '⊞'} {d.nameZh || d.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {/* ArtMesh Vertex Sculpt Brush Section */}
+            <div className="space-y-2.5 border border-[var(--line)] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-[var(--ink)]">顶点画笔雕刻</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextEnabled = !brushConfig.enabled;
+                    onBrushConfigChange({ enabled: nextEnabled });
+                    if (nextEnabled && !showOverlay) onToggleOverlay();
+                  }}
+                  className={`px-2 h-6 border text-[10px] font-medium cursor-pointer transition-colors ${
+                    brushConfig.enabled
+                      ? 'border-[var(--ink)] bg-[var(--ink)] text-white'
+                      : 'border-[var(--line)] bg-paper text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  画笔雕刻: {brushConfig.enabled ? '已开启' : '未开启'}
+                </button>
+              </div>
+
+              {/* 3 Segmented Brush Mode Buttons */}
+              <div className="grid grid-cols-3 border border-[var(--line)]">
+                {(
+                  [
+                    { id: 'push', label: '推拉' },
+                    { id: 'smooth', label: '平滑' },
+                    { id: 'erase', label: '还原' },
+                  ] as const
+                ).map(({ id, label }, idx) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => onBrushConfigChange({ mode: id })}
+                    className={`h-7 text-[11px] cursor-pointer transition-colors ${
+                      idx > 0 ? 'border-l border-[var(--line)]' : ''
+                    } ${
+                      brushConfig.mode === id
+                        ? 'bg-[var(--ink)] text-white font-medium'
+                        : 'bg-paper text-[var(--grey)] hover:text-[var(--ink)] hover:bg-[var(--soft)]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Brush Radius & Strength Sliders */}
+              <div className="space-y-2">
+                <div>
+                  <div className="flex items-baseline justify-between text-[11px] mb-0.5">
+                    <span className="text-[var(--ink)]">笔刷半径</span>
+                    <span className="num text-[11px] text-[var(--grey)]">
+                      {Math.round(brushConfig.radiusPx)} px
+                    </span>
+                  </div>
+                  <SwissSlider
+                    min={15}
+                    max={160}
+                    step={1}
+                    value={brushConfig.radiusPx}
+                    onChange={(val) => onBrushConfigChange({ radiusPx: val })}
+                    onDoubleClick={() => onBrushConfigChange({ radiusPx: 55 })}
+                  />
+                </div>
+                <div>
+                  <div className="flex items-baseline justify-between text-[11px] mb-0.5">
+                    <span className="text-[var(--ink)]">笔刷强度</span>
+                    <span className="num text-[11px] text-[var(--grey)]">
+                      {brushConfig.strength.toFixed(2)}
+                    </span>
+                  </div>
+                  <SwissSlider
+                    min={0.1}
+                    max={1.0}
+                    step={0.02}
+                    value={brushConfig.strength}
+                    onChange={(val) => onBrushConfigChange({ strength: val })}
+                    onDoubleClick={() => onBrushConfigChange({ strength: 0.6 })}
+                  />
+                </div>
+              </div>
+
+              {/* Sculpt Binding Selector + "+ 绑定参数形态" */}
+              <div className="pt-2 border-t border-[var(--line)] space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] gap-1">
+                  <span className="text-[var(--grey)]">雕刻形态层</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowMeshBindingPicker((v) => !v)}
+                    className={`px-1.5 h-5 border text-[10px] cursor-pointer transition-colors ${
+                      showMeshBindingPicker
+                        ? 'border-[var(--ink)] bg-[var(--ink)] text-white'
+                        : 'border-[var(--line)] hover:border-[var(--ink)] bg-paper text-[var(--ink)]'
+                    }`}
+                  >
+                    + 绑定参数形态
+                  </button>
+                </div>
+
+                {showMeshBindingPicker && (
+                  <div className="border border-[var(--ink)] bg-[var(--soft)] p-2 space-y-1.5">
+                    <select
+                      value={meshBindingParam}
+                      onChange={(e) => setMeshBindingParam(e.target.value as ParamId)}
+                      className="w-full h-7 px-1.5 bg-paper border border-[var(--line)] focus:border-[var(--ink)] focus:outline-none text-[11px] text-[var(--ink)]"
+                    >
+                      {PARAM_DEFINITIONS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.labelZh} ({p.id})
+                        </option>
+                      ))}
+                    </select>
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onEnsureMeshSculptBinding(selectedMeshNode.partId, [meshBindingParam]);
+                          setShowMeshBindingPicker(false);
+                        }}
+                        className="h-6 bg-[var(--ink)] text-white text-[11px] font-medium hover:opacity-85 cursor-pointer"
+                      >
+                        创建 / 切换
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowMeshBindingPicker(false)}
+                        className="h-6 border border-[var(--line)] hover:border-[var(--ink)] bg-paper text-[11px] text-[var(--grey)] hover:text-[var(--ink)] cursor-pointer"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-1">
+                  {!meshSculptBindings.some((e) => e.binding.paramIds.length === 0) && (
+                    <button
+                      type="button"
+                      onClick={() => onEnsureMeshSculptBinding(selectedMeshNode.partId, [])}
+                      className="px-2 py-1 border border-[var(--line)] hover:border-[var(--ink)] bg-paper text-[11px] text-[var(--grey)] hover:text-[var(--ink)] cursor-pointer transition-colors"
+                    >
+                      + 默认形态
+                    </button>
+                  )}
+                  {meshSculptBindings.map(({ bindingIndex, binding }) => {
+                    const active = activeMeshSculptEntry?.bindingIndex === bindingIndex;
+                    const label =
+                      binding.paramIds.length > 0
+                        ? binding.paramIds.map(getParamShortLabel).join(' × ')
+                        : '默认形态';
+                    return (
+                      <button
+                        key={binding.id}
+                        type="button"
+                        onClick={() => onSelectMeshBinding(bindingIndex)}
+                        className={`px-2 py-1 border text-[11px] cursor-pointer transition-colors ${
+                          active
+                            ? 'border-[var(--ink)] bg-[var(--ink)] text-white font-medium'
+                            : 'border-[var(--line)] bg-paper text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
+                        }`}
+                        title={binding.paramIds.join(' × ') || '静态基础顶点形态'}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Mesh Keyform Tick Pills */}
+                {activeMeshSculptEntry && meshKeyformEntries.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-baseline justify-between text-[10px]">
+                      <span className="text-[var(--grey)]">
+                        关键点 ({meshKeyformEntries.length})
+                      </span>
+                      <span className="num text-[var(--muted)]">
+                        {exactMatchedMeshKfIdx !== null
+                          ? `已锁定 #${exactMatchedMeshKfIdx}`
+                          : '插值中（点击吸附）'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {meshKeyformEntries.map((entry) => {
+                        const isExact = exactMatchedMeshKfIdx === entry.flatIndex;
+                        const isSelected = safeMeshKeyformIndex === entry.flatIndex;
+                        return (
+                          <button
+                            key={entry.flatIndex}
+                            type="button"
+                            onClick={() =>
+                              onSelectMeshKeyform(
+                                activeMeshSculptEntry.bindingIndex,
+                                entry.flatIndex,
+                                entry.paramPatch
+                              )
+                            }
+                            className={`h-7 px-2.5 border num text-[11px] cursor-pointer transition-colors ${
+                              isExact
+                                ? 'border-[var(--ink)] bg-[var(--ink)] text-white font-bold'
+                                : isSelected
+                                  ? 'border-[var(--ink)] bg-[var(--soft)] text-[var(--ink)] font-medium'
+                                  : 'border-[var(--line)] bg-paper text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
+                            }`}
+                          >
+                            {entry.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {brushConfig.enabled && (
+                  <div className="border border-[var(--ink)] bg-[var(--soft)] px-2 py-1.5 text-[10px] text-[var(--ink)] leading-relaxed">
+                    画笔已就绪：直接在左侧画布按住左键涂抹雕刻顶点
+                  </div>
+                )}
+
+                {activeMeshSculptEntry && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onResetMeshKeyform(
+                        selectedMeshNode.partId,
+                        activeMeshSculptEntry.bindingIndex,
+                        safeMeshKeyformIndex
+                      )
+                    }
+                    className="w-full h-7 border border-[var(--line)] hover:border-[var(--ink)] bg-paper hover:bg-[var(--soft)] text-[11px] text-[var(--ink)] cursor-pointer transition-colors"
+                  >
+                    重置当前顶点形态
+                  </button>
+                )}
+              </div>
+            </div>
+          </>
         ) : (
           <div className="py-6 text-center text-[11px] text-[var(--muted)]">
-            点击上方树节点查看并编辑变形器
+            点击上方树节点编辑变形器或 ArtMesh 顶点
           </div>
         )}
 
-        {/* Global Deformer Actions: Reset All + Export rig.json */}
-        <div className="pt-2.5 border-t border-[var(--line)] grid grid-cols-2 gap-1.5">
+        {/* Footer Reset All Deformers */}
+        <div className="pt-2 border-t border-[var(--line)]">
           <button
             type="button"
             onClick={onResetAllDeformers}
-            className="h-8 border border-[var(--line)] hover:border-[var(--ink)] bg-paper hover:bg-[var(--soft)] text-[11px] text-[var(--ink)] cursor-pointer transition-colors"
+            className="w-full h-7 border border-[var(--line)] hover:border-[var(--ink)] bg-paper hover:bg-[var(--soft)] text-[11px] text-[var(--ink)] cursor-pointer transition-colors"
           >
             重置全部变形器
-          </button>
-          <button
-            type="button"
-            onClick={onExportRigJson}
-            className="h-8 bg-[var(--ink)] text-white hover:opacity-85 text-[11px] font-medium cursor-pointer transition-opacity"
-          >
-            导出 rig.json
           </button>
         </div>
       </div>

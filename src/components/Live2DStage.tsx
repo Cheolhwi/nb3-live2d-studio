@@ -17,6 +17,7 @@ import {
 import {
   Live2DWebGLRenderer,
   screenDeltaToWorldDelta,
+  screenToWorld,
   worldToScreen,
 } from '../engine/webglRenderer';
 import {
@@ -24,6 +25,17 @@ import {
   findMatchingKeyformIndex,
   findNearestKeyformEntry,
 } from '../utils/keyformHelpers';
+
+export type DeformerSelection =
+  | { kind: 'deformer'; id: string }
+  | { kind: 'mesh'; partId: string };
+
+export interface MeshBrushConfig {
+  enabled: boolean;
+  mode: 'push' | 'smooth' | 'erase';
+  radiusPx: number;
+  strength: number;
+}
 
 export interface Live2DStageHandle {
   syncOverlay: () => void;
@@ -36,8 +48,11 @@ interface Live2DStageProps {
   liveParamsRef: RefObject<ParamValues>;
   renderOptions: RenderOptions;
   isDarkCanvas: boolean;
-  selectedDeformerId: string | null;
+  selection: DeformerSelection | null;
   selectedBindingIndex: number;
+  selectedMeshBindingIndex: number;
+  selectedMeshKeyformIndex: number;
+  brushConfig: MeshBrushConfig;
   showDeformerOverlay: boolean;
   treeVersion: number;
   onPanChange: (panX: number, panY: number) => void;
@@ -48,6 +63,8 @@ interface Live2DStageProps {
     keyformIndex: number,
     paramPatch: Partial<ParamValues>
   ) => void;
+  onBeginGestureUndo: () => void;
+  onEndGestureUndo: () => void;
   onDragWarpControlPoint: (
     deformerId: string,
     bindingIndex: number,
@@ -55,6 +72,19 @@ interface Live2DStageProps {
     cpIndex: number,
     localDx: number,
     localDy: number,
+    commit: boolean
+  ) => void;
+  onPrepareMeshBrushStroke: (
+    partId: string
+  ) => { bindingIndex: number; keyformIndex: number } | null;
+  onApplyMeshBrushStroke: (
+    partId: string,
+    bindingIndex: number,
+    keyformIndex: number,
+    centerWorldX: number,
+    centerWorldY: number,
+    worldDx: number,
+    worldDy: number,
     commit: boolean
   ) => void;
 }
@@ -69,6 +99,15 @@ interface CpDragState {
   lastClientY: number;
 }
 
+interface BrushStrokeState {
+  active: boolean;
+  partId: string;
+  bindingIndex: number;
+  keyformIndex: number;
+  lastSx: number;
+  lastSy: number;
+}
+
 export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(function Live2DStage(
   {
     canvasRef,
@@ -77,15 +116,22 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
     liveParamsRef,
     renderOptions,
     isDarkCanvas,
-    selectedDeformerId,
+    selection,
     selectedBindingIndex,
+    selectedMeshBindingIndex: _selectedMeshBindingIndex,
+    selectedMeshKeyformIndex: _selectedMeshKeyformIndex,
+    brushConfig,
     showDeformerOverlay,
     treeVersion,
     onPanChange,
     onZoomDelta,
     onResetView,
     onSnapKeyform,
+    onBeginGestureUndo,
+    onEndGestureUndo,
     onDragWarpControlPoint,
+    onPrepareMeshBrushStroke,
+    onApplyMeshBrushStroke,
   },
   ref
 ) {
@@ -113,6 +159,24 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
     lastClientY: 0,
   });
 
+  const brushStrokeRef = useRef<BrushStrokeState>({
+    active: false,
+    partId: '',
+    bindingIndex: 0,
+    keyformIndex: 0,
+    lastSx: 0,
+    lastSy: 0,
+  });
+
+  const brushPointerRef = useRef<{ visible: boolean; sx: number; sy: number }>({
+    visible: false,
+    sx: 0,
+    sy: 0,
+  });
+
+  const brushConfigRef = useRef(brushConfig);
+  brushConfigRef.current = brushConfig;
+
   const [draggedCpIndex, setDraggedCpIndex] = useState<number | null>(null);
   const [hoveredCpIndex, setHoveredCpIndex] = useState<number | null>(null);
 
@@ -129,6 +193,21 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
   const rotAxisYHaloRef = useRef<SVGLineElement | null>(null);
   const rotAxisYRef = useRef<SVGLineElement | null>(null);
   const rotAxisYLabelRef = useRef<SVGTextElement | null>(null);
+
+  // Imperative SVG refs for ArtMesh wireframe & circular sculpt brush cursor
+  const meshWireHaloRef = useRef<SVGPathElement | null>(null);
+  const meshWireMainRef = useRef<SVGPathElement | null>(null);
+  const meshDotsHaloRef = useRef<SVGPathElement | null>(null);
+  const meshDotsMainRef = useRef<SVGPathElement | null>(null);
+  const brushCursorGroupRef = useRef<SVGGElement | null>(null);
+  const brushCircleHaloRef = useRef<SVGCircleElement | null>(null);
+  const brushCircleMainRef = useRef<SVGCircleElement | null>(null);
+
+  const selectedDeformerId = selection?.kind === 'deformer' ? selection.id : null;
+  const selectedMeshPartId = selection?.kind === 'mesh' ? selection.partId : null;
+  const isMeshBrushActive = Boolean(
+    selectedMeshPartId && showDeformerOverlay && brushConfig.enabled
+  );
 
   // Resolve selected deformer metadata (only re-runs when selection or tree changes)
   const selectedNode = useMemo<DeformerNode | null>(() => {
@@ -158,27 +237,117 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
     return { cols, rows, cpCount, edges };
   }, [selectedNode]);
 
+  const syncBrushCursor = useCallback(() => {
+    const cg = brushCursorGroupRef.current;
+    if (!cg) return;
+    const ptr = brushPointerRef.current;
+    const cfg = brushConfigRef.current;
+    if (!showDeformerOverlay || !selectedMeshPartId || !cfg.enabled || !ptr.visible) {
+      cg.style.display = 'none';
+      return;
+    }
+    const proj = rendererRef.current?.getCanvasProjection();
+    if (!proj) {
+      cg.style.display = 'none';
+      return;
+    }
+    const screenPerWorld = (proj.viewportWidth * proj.scaleX * proj.zoom) / Math.max(1, proj.canvasWidth);
+    const screenRadius = Math.max(2, cfg.radiusPx * screenPerWorld);
+    const rStr = screenRadius.toFixed(2);
+
+    cg.style.display = 'inline';
+    cg.setAttribute('transform', `translate(${ptr.sx.toFixed(2)}, ${ptr.sy.toFixed(2)})`);
+    if (brushCircleHaloRef.current) brushCircleHaloRef.current.setAttribute('r', rStr);
+    if (brushCircleMainRef.current) brushCircleMainRef.current.setAttribute('r', rStr);
+  }, [showDeformerOverlay, selectedMeshPartId, rendererRef]);
+
   const syncOverlay = useCallback(() => {
     const g = overlayGroupRef.current;
     if (!g) return;
 
-    if (!showDeformerOverlay || !selectedDeformerId) {
+    if (!showDeformerOverlay || !selection) {
       g.style.display = 'none';
+      if (brushCursorGroupRef.current) brushCursorGroupRef.current.style.display = 'none';
       return;
     }
 
     const renderer = rendererRef.current;
-    const tree = renderer?.getDeformerTree();
-    const evalTree = renderer?.getLatestEvalStates();
     const proj = renderer?.getCanvasProjection();
+    if (!renderer || !proj) {
+      g.style.display = 'none';
+      if (brushCursorGroupRef.current) brushCursorGroupRef.current.style.display = 'none';
+      return;
+    }
 
-    if (!tree || !evalTree || !proj) {
+    if (selection.kind === 'mesh') {
+      const live = renderer.getPartLiveVertices(selection.partId);
+      if (!live) {
+        g.style.display = 'none';
+        if (brushCursorGroupRef.current) brushCursorGroupRef.current.style.display = 'none';
+        return;
+      }
+
+      g.style.display = 'inline';
+
+      const { positions, cols, rows } = live;
+      const stride = cols + 1;
+      const vertCount = stride * (rows + 1);
+      const sxArr = new Float32Array(vertCount);
+      const syArr = new Float32Array(vertCount);
+
+      for (let v = 0; v < vertCount; v++) {
+        const [sx, sy] = worldToScreen(positions[v * 2], positions[v * 2 + 1], proj);
+        sxArr[v] = sx;
+        syArr[v] = sy;
+      }
+
+      const wireParts: string[] = [];
+      for (let r = 0; r <= rows; r++) {
+        const rowOff = r * stride;
+        let seg = `M${sxArr[rowOff].toFixed(1)} ${syArr[rowOff].toFixed(1)}`;
+        for (let c = 1; c <= cols; c++) {
+          const idx = rowOff + c;
+          seg += `L${sxArr[idx].toFixed(1)} ${syArr[idx].toFixed(1)}`;
+        }
+        wireParts.push(seg);
+      }
+      for (let c = 0; c <= cols; c++) {
+        let seg = `M${sxArr[c].toFixed(1)} ${syArr[c].toFixed(1)}`;
+        for (let r = 1; r <= rows; r++) {
+          const idx = r * stride + c;
+          seg += `L${sxArr[idx].toFixed(1)} ${syArr[idx].toFixed(1)}`;
+        }
+        wireParts.push(seg);
+      }
+      const wireD = wireParts.join('');
+      if (meshWireHaloRef.current) meshWireHaloRef.current.setAttribute('d', wireD);
+      if (meshWireMainRef.current) meshWireMainRef.current.setAttribute('d', wireD);
+
+      const dotParts: string[] = new Array(vertCount);
+      for (let v = 0; v < vertCount; v++) {
+        dotParts[v] = `M${sxArr[v].toFixed(1)} ${syArr[v].toFixed(1)}l0.01 0`;
+      }
+      const dotD = dotParts.join('');
+      if (meshDotsHaloRef.current) meshDotsHaloRef.current.setAttribute('d', dotD);
+      if (meshDotsMainRef.current) meshDotsMainRef.current.setAttribute('d', dotD);
+
+      syncBrushCursor();
+      return;
+    }
+
+    // Deformer selection mode
+    if (brushCursorGroupRef.current) brushCursorGroupRef.current.style.display = 'none';
+
+    const tree = renderer.getDeformerTree();
+    const evalTree = renderer.getLatestEvalStates();
+
+    if (!tree || !evalTree) {
       g.style.display = 'none';
       return;
     }
 
     const cage = computeDeformerWorldCage(
-      selectedDeformerId,
+      selection.id,
       tree,
       evalTree.states,
       evalTree.nodeMap
@@ -298,7 +467,7 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
         rotAxisYLabelRef.current.setAttribute('y', (oy + uyY * 1.22 + 3).toFixed(2));
       }
     }
-  }, [showDeformerOverlay, selectedDeformerId, rendererRef, warpGeometry]);
+  }, [showDeformerOverlay, selection, rendererRef, warpGeometry, syncBrushCursor]);
 
   useImperativeHandle(ref, () => ({ syncOverlay }), [syncOverlay]);
 
@@ -334,6 +503,8 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
 
       // Snap params to the active/nearest Keyform and switch to Manual mode
       onSnapKeyform(bIdx, targetKfIdx, targetPatch);
+      // Capture undo snapshot once before first delta of this CP drag
+      onBeginGestureUndo();
 
       panDragRef.current.active = false;
       cpDragRef.current = {
@@ -348,7 +519,14 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
       setDraggedCpIndex(cpIndex);
       e.currentTarget.setPointerCapture(e.pointerId);
     },
-    [deformerTreeRef, selectedDeformerId, selectedBindingIndex, liveParamsRef, onSnapKeyform]
+    [
+      deformerTreeRef,
+      selectedDeformerId,
+      selectedBindingIndex,
+      liveParamsRef,
+      onSnapKeyform,
+      onBeginGestureUndo,
+    ]
   );
 
   const handleCpPointerMove = useCallback(
@@ -414,9 +592,162 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
         0,
         true
       );
+      onEndGestureUndo();
     },
-    [onDragWarpControlPoint]
+    [onDragWarpControlPoint, onEndGestureUndo]
   );
+
+  const handleCanvasPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLCanvasElement>) => {
+      if (cpDragRef.current.active) return;
+
+      const rect = e.currentTarget.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+
+      if (isMeshBrushActive && selectedMeshPartId && e.button === 0) {
+        e.preventDefault();
+        panDragRef.current.active = false;
+        brushPointerRef.current = { visible: true, sx, sy };
+
+        const prepared = onPrepareMeshBrushStroke(selectedMeshPartId);
+        if (!prepared) {
+          syncBrushCursor();
+          return;
+        }
+
+        brushStrokeRef.current = {
+          active: true,
+          partId: selectedMeshPartId,
+          bindingIndex: prepared.bindingIndex,
+          keyformIndex: prepared.keyformIndex,
+          lastSx: sx,
+          lastSy: sy,
+        };
+        e.currentTarget.setPointerCapture(e.pointerId);
+
+        const proj = rendererRef.current?.getCanvasProjection();
+        if (proj && brushConfigRef.current.mode !== 'push') {
+          const [wx, wy] = screenToWorld(sx, sy, proj);
+          onApplyMeshBrushStroke(
+            selectedMeshPartId,
+            prepared.bindingIndex,
+            prepared.keyformIndex,
+            wx,
+            wy,
+            0,
+            0,
+            false
+          );
+        }
+        syncBrushCursor();
+        return;
+      }
+
+      panDragRef.current = {
+        active: true,
+        startX: e.clientX,
+        startY: e.clientY,
+        panX: renderOptions.panX,
+        panY: renderOptions.panY,
+      };
+      e.currentTarget.setPointerCapture(e.pointerId);
+    },
+    [
+      isMeshBrushActive,
+      selectedMeshPartId,
+      onPrepareMeshBrushStroke,
+      rendererRef,
+      onApplyMeshBrushStroke,
+      syncBrushCursor,
+      renderOptions.panX,
+      renderOptions.panY,
+    ]
+  );
+
+  const handleCanvasPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLCanvasElement>) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+
+      if (isMeshBrushActive) {
+        brushPointerRef.current = { visible: true, sx, sy };
+        syncBrushCursor();
+      }
+
+      const stroke = brushStrokeRef.current;
+      if (stroke.active) {
+        const dsx = sx - stroke.lastSx;
+        const dsy = sy - stroke.lastSy;
+        const midSx = (stroke.lastSx + sx) * 0.5;
+        const midSy = (stroke.lastSy + sy) * 0.5;
+        stroke.lastSx = sx;
+        stroke.lastSy = sy;
+
+        const proj = rendererRef.current?.getCanvasProjection();
+        if (!proj) return;
+        const mode = brushConfigRef.current.mode;
+        if (mode === 'push' && dsx === 0 && dsy === 0) return;
+
+        const [wx, wy] = screenToWorld(midSx, midSy, proj);
+        const [worldDx, worldDy] = screenDeltaToWorldDelta(dsx, dsy, proj);
+        if (!Number.isFinite(wx) || !Number.isFinite(wy)) return;
+
+        onApplyMeshBrushStroke(
+          stroke.partId,
+          stroke.bindingIndex,
+          stroke.keyformIndex,
+          wx,
+          wy,
+          worldDx,
+          worldDy,
+          false
+        );
+        return;
+      }
+
+      if (cpDragRef.current.active || !panDragRef.current.active) return;
+      const dx = ((e.clientX - panDragRef.current.startX) / Math.max(1, rect.width)) * 2;
+      const dy = -((e.clientY - panDragRef.current.startY) / Math.max(1, rect.height)) * 2;
+      onPanChange(panDragRef.current.panX + dx, panDragRef.current.panY + dy);
+    },
+    [isMeshBrushActive, syncBrushCursor, rendererRef, onApplyMeshBrushStroke, onPanChange]
+  );
+
+  const handleCanvasPointerUp = useCallback(
+    (e: ReactPointerEvent<HTMLCanvasElement>) => {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (brushStrokeRef.current.active) {
+        const stroke = brushStrokeRef.current;
+        stroke.active = false;
+        onApplyMeshBrushStroke(
+          stroke.partId,
+          stroke.bindingIndex,
+          stroke.keyformIndex,
+          0,
+          0,
+          0,
+          0,
+          true
+        );
+        onEndGestureUndo();
+      }
+      panDragRef.current.active = false;
+    },
+    [onApplyMeshBrushStroke, onEndGestureUndo]
+  );
+
+  const handleCanvasPointerLeave = useCallback(() => {
+    if (!brushStrokeRef.current.active) {
+      brushPointerRef.current.visible = false;
+      if (brushCursorGroupRef.current) {
+        brushCursorGroupRef.current.style.display = 'none';
+      }
+    }
+  }, []);
 
   const strokeInk = isDarkCanvas ? '#ffffff' : '#111111';
   const strokeHalo = isDarkCanvas ? 'rgba(0, 0, 0, 0.72)' : 'rgba(255, 255, 255, 0.84)';
@@ -427,32 +758,16 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
     <>
       <canvas
         ref={canvasRef}
-        className="w-full h-full block cursor-grab active:cursor-grabbing"
-        onMouseMove={(e) => {
-          if (cpDragRef.current.active || !panDragRef.current.active) return;
-          const rect = e.currentTarget.getBoundingClientRect();
-          const dx = ((e.clientX - panDragRef.current.startX) / Math.max(1, rect.width)) * 2;
-          const dy = -((e.clientY - panDragRef.current.startY) / Math.max(1, rect.height)) * 2;
-          onPanChange(panDragRef.current.panX + dx, panDragRef.current.panY + dy);
-        }}
-        onMouseDown={(e) => {
-          if (cpDragRef.current.active) return;
-          panDragRef.current = {
-            active: true,
-            startX: e.clientX,
-            startY: e.clientY,
-            panX: renderOptions.panX,
-            panY: renderOptions.panY,
-          };
-        }}
-        onMouseUp={() => {
-          panDragRef.current.active = false;
-        }}
-        onMouseLeave={() => {
-          panDragRef.current.active = false;
-        }}
+        className={`w-full h-full block touch-none ${
+          isMeshBrushActive ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
+        }`}
+        onPointerDown={handleCanvasPointerDown}
+        onPointerMove={handleCanvasPointerMove}
+        onPointerUp={handleCanvasPointerUp}
+        onPointerCancel={handleCanvasPointerUp}
+        onPointerLeave={handleCanvasPointerLeave}
         onDoubleClick={() => {
-          if (cpDragRef.current.active) return;
+          if (cpDragRef.current.active || isMeshBrushActive) return;
           onResetView();
         }}
         onWheel={(e) => {
@@ -461,13 +776,13 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
         }}
       />
 
-      {/* Synchronized 1:1 Interactive Deformer Overlay (Warp Cage / Rotation Pivot) */}
+      {/* Synchronized 1:1 Interactive Deformer & ArtMesh Sculpt Overlay */}
       <svg
         className="absolute inset-0 w-full h-full pointer-events-none z-[5] overflow-visible select-none"
         aria-hidden={!showDeformerOverlay}
       >
         <g ref={overlayGroupRef} style={{ display: 'none' }}>
-          {selectedNode?.type === 'warp' && warpGeometry && (
+          {selection?.kind === 'deformer' && selectedNode?.type === 'warp' && warpGeometry && (
             <>
               {/* Contrast halo edges */}
               {warpGeometry.edges.map((_, idx) => (
@@ -533,7 +848,7 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
             </>
           )}
 
-          {selectedNode?.type === 'rotation' && (
+          {selection?.kind === 'deformer' && selectedNode?.type === 'rotation' && (
             <>
               {/* Rotated local +X axis arm */}
               <line
@@ -626,6 +941,72 @@ export const Live2DStage = forwardRef<Live2DStageHandle, Live2DStageProps>(funct
               </g>
             </>
           )}
+
+          {selection?.kind === 'mesh' && (
+            <>
+              {/* Live deformed ArtMesh grid lines (updated imperatively at 60fps) */}
+              <path
+                ref={meshWireHaloRef}
+                fill="none"
+                stroke={strokeHalo}
+                strokeWidth={2.2}
+                pointerEvents="none"
+              />
+              <path
+                ref={meshWireMainRef}
+                fill="none"
+                stroke={strokeInk}
+                strokeWidth={0.9}
+                strokeOpacity={0.82}
+                pointerEvents="none"
+              />
+              {/* Subtle vertex dots */}
+              <path
+                ref={meshDotsHaloRef}
+                fill="none"
+                stroke={strokeHalo}
+                strokeWidth={4.6}
+                strokeLinecap="round"
+                pointerEvents="none"
+              />
+              <path
+                ref={meshDotsMainRef}
+                fill="none"
+                stroke={strokeInk}
+                strokeWidth={2.6}
+                strokeLinecap="round"
+                pointerEvents="none"
+              />
+            </>
+          )}
+        </g>
+
+        {/* Live circular ArtMesh sculpt brush cursor */}
+        <g ref={brushCursorGroupRef} style={{ display: 'none' }} pointerEvents="none">
+          <circle
+            ref={brushCircleHaloRef}
+            cx={0}
+            cy={0}
+            r={30}
+            fill="none"
+            stroke={strokeHalo}
+            strokeWidth={2.8}
+            strokeDasharray="5 4"
+          />
+          <circle
+            ref={brushCircleMainRef}
+            cx={0}
+            cy={0}
+            r={30}
+            fill="none"
+            stroke={strokeInk}
+            strokeWidth={1.2}
+            strokeDasharray="5 4"
+          />
+          <line x1={-4} y1={0} x2={4} y2={0} stroke={strokeHalo} strokeWidth={2.4} />
+          <line x1={0} y1={-4} x2={0} y2={4} stroke={strokeHalo} strokeWidth={2.4} />
+          <line x1={-4} y1={0} x2={4} y2={0} stroke={strokeInk} strokeWidth={1.1} />
+          <line x1={0} y1={-4} x2={0} y2={4} stroke={strokeInk} strokeWidth={1.1} />
         </g>
       </svg>
     </>

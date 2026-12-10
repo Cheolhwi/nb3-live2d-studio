@@ -46,6 +46,33 @@ export function worldToScreen(
 }
 
 /**
+ * Converts a CSS viewport pointer position `(sx, sy)` into exact world-space canvas coordinates `(wx, wy)`.
+ */
+export function screenToWorld(
+  sx: number,
+  sy: number,
+  proj: CanvasProjection
+): [number, number] {
+  const denomX = proj.scaleX * proj.zoom;
+  const denomY = proj.scaleY * proj.zoom;
+  if (
+    proj.viewportWidth < 1e-6 ||
+    proj.viewportHeight < 1e-6 ||
+    Math.abs(denomX) < 1e-9 ||
+    Math.abs(denomY) < 1e-9
+  ) {
+    return [0, 0];
+  }
+  const ndcX = (sx / proj.viewportWidth) * 2 - 1;
+  const ndcY = 1 - (sy / proj.viewportHeight) * 2;
+  const normX = (ndcX - proj.panX) / denomX;
+  const normY = (ndcY - proj.panY) / denomY;
+  const wx = (normX + 1) * 0.5 * proj.canvasWidth;
+  const wy = (1 - normY) * 0.5 * proj.canvasHeight;
+  return [wx, wy];
+}
+
+/**
  * Converts a CSS viewport pointer delta `(dsx, dsy)` into exact world-space canvas px delta `(dwx, dwy)`.
  */
 export function screenDeltaToWorldDelta(
@@ -68,6 +95,8 @@ interface LoadedPart {
   wireIndexBuffer: WebGLBuffer;
   indexCount: number;
   wireIndexCount: number;
+  cols: number;
+  rows: number;
   basePositions: Float32Array;
   deformedPositions: Float32Array;
   uvs: Float32Array;
@@ -393,6 +422,8 @@ export class Live2DWebGLRenderer {
         wireIndexBuffer,
         indexCount: indices.length,
         wireIndexCount: wireIndices.length,
+        cols,
+        rows,
         basePositions,
         deformedPositions,
         uvs,
@@ -424,6 +455,19 @@ export class Live2DWebGLRenderer {
 
   public getCanvasProjection(): CanvasProjection | null {
     return this.latestProjection;
+  }
+
+  public getPartLiveVertices(
+    partId: string
+  ): { positions: Float32Array; basePositions: Float32Array; cols: number; rows: number } | null {
+    const part = this.partMap.get(partId);
+    if (!part) return null;
+    return {
+      positions: part.deformedPositions,
+      basePositions: part.basePositions,
+      cols: part.cols,
+      rows: part.rows,
+    };
   }
 
   public updatePartState(partStates: Record<string, { visible: boolean; opacity: number }>): void {

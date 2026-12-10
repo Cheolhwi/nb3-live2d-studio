@@ -1071,3 +1071,81 @@ export function worldDeltaToDeformerLocalDelta(
 
   return [dlx, dly];
 }
+
+/**
+ * Converts a canvas world-space brush delta `(worldDx, worldDy)` applied near an ArtMesh vertex's
+ * pre-deformer local coordinate `(localBaseX, localBaseY)` into the ArtMesh's local Keyform delta
+ * `(localDx, localDy)`.
+ *
+ * Uses a 2x2 central-difference inverse Jacobian of `transformPointThroughChain` through
+ * `meshNode.parentDeformerId`'s full ancestor chain, refined with Newton-Raphson iterations
+ * so both affine and nonlinear warp ancestor chains invert accurately (< 1e-6 px).
+ */
+export function worldDeltaToMeshLocalDelta(
+  partId: string,
+  localBaseX: number,
+  localBaseY: number,
+  worldDx: number,
+  worldDy: number,
+  tree: DeformerTree,
+  evalTree: EvaluatedDeformerTree
+): [number, number] {
+  if (worldDx === 0 && worldDy === 0) return [0, 0];
+
+  const meshNode = tree.artMeshes.find((m) => m.partId === partId);
+  if (!meshNode || meshNode.parentDeformerId === null) {
+    return [worldDx, worldDy];
+  }
+
+  const parentState = evalTree.states.get(meshNode.parentDeformerId);
+  if (!parentState) {
+    return [worldDx, worldDy];
+  }
+
+  const chain: string[] = [meshNode.parentDeformerId, ...parentState.parentChain];
+  const { states, nodeMap } = evalTree;
+
+  const w0 = transformPointThroughChain(localBaseX, localBaseY, chain, states, nodeMap);
+  const targetX = w0.x + worldDx;
+  const targetY = w0.y + worldDy;
+
+  const eps = 1e-3;
+  const inv2Eps = 0.5 / eps;
+  const maxIter = 8;
+
+  let dlx = 0;
+  let dly = 0;
+
+  for (let iter = 0; iter < maxIter; iter++) {
+    const curX = localBaseX + dlx;
+    const curY = localBaseY + dly;
+    const curW = iter === 0 ? w0 : transformPointThroughChain(curX, curY, chain, states, nodeMap);
+    const ex = targetX - curW.x;
+    const ey = targetY - curW.y;
+    if (Math.hypot(ex, ey) < 1e-8) {
+      break;
+    }
+
+    const fxp = transformPointThroughChain(curX + eps, curY, chain, states, nodeMap);
+    const fxm = transformPointThroughChain(curX - eps, curY, chain, states, nodeMap);
+    const fyp = transformPointThroughChain(curX, curY + eps, chain, states, nodeMap);
+    const fym = transformPointThroughChain(curX, curY - eps, chain, states, nodeMap);
+
+    const j00 = (fxp.x - fxm.x) * inv2Eps;
+    const j10 = (fxp.y - fxm.y) * inv2Eps;
+    const j01 = (fyp.x - fym.x) * inv2Eps;
+    const j11 = (fyp.y - fym.y) * inv2Eps;
+
+    const det = j00 * j11 - j01 * j10;
+    if (Math.abs(det) < 1e-10) {
+      if (iter === 0) return [worldDx, worldDy];
+      break;
+    }
+
+    const invDet = 1 / det;
+    dlx += (j11 * ex - j01 * ey) * invDet;
+    dly += (-j10 * ex + j00 * ey) * invDet;
+  }
+
+  return [dlx, dly];
+}

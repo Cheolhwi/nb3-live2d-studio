@@ -7,8 +7,9 @@
  *   GET  /api/models              -> list default + user-decomposed models
  *   POST /api/decompose           -> upload front image (base64 data URL) & start async NB3 pipeline
  *   GET  /api/jobs/:id/events     -> Server-Sent Events live progress stream
- *   GET  /api/models/:id/files/*  -> serve model rig.json / parts/*.png / master_front.png directly (no Vite publicFiles lag)
- *   GET  /api/models/:id/zip      -> download all decomposed RGBA parts + rig.json as a .zip archive
+ *   GET  /api/models/:id/files/*         -> serve model rig.json / parts/*.png / master_front.png directly (no Vite publicFiles lag)
+ *   PUT  /api/models/:id/deformer-tree   -> validate & atomically persist updated deformerTree into rig.json (with .bak backup)
+ *   GET  /api/models/:id/zip             -> download all decomposed RGBA parts + rig.json as a .zip archive
  */
 
 import http from 'http';
@@ -36,10 +37,63 @@ function sendJson(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
   });
   res.end(JSON.stringify(data));
+}
+
+function validateDeformerTree(deformerTree) {
+  if (!deformerTree || typeof deformerTree !== 'object' || Array.isArray(deformerTree)) {
+    return 'Missing or invalid deformerTree object';
+  }
+  if (deformerTree.version !== '2.0') {
+    return `Unsupported deformerTree version: expected "2.0", got ${JSON.stringify(deformerTree.version)}`;
+  }
+  if (!Array.isArray(deformerTree.deformers)) {
+    return 'deformerTree.deformers must be an array';
+  }
+  if (!Array.isArray(deformerTree.artMeshes)) {
+    return 'deformerTree.artMeshes must be an array';
+  }
+
+  const parentMap = new Map();
+  for (let i = 0; i < deformerTree.deformers.length; i++) {
+    const d = deformerTree.deformers[i];
+    if (!d || typeof d !== 'object' || typeof d.id !== 'string' || d.id.trim() === '') {
+      return `Invalid deformer at index ${i}: missing non-empty string id`;
+    }
+    if (parentMap.has(d.id)) {
+      return `Duplicate deformer id: "${d.id}"`;
+    }
+    if (d.parentId !== null && d.parentId !== undefined && typeof d.parentId !== 'string') {
+      return `Invalid parentId on deformer "${d.id}"`;
+    }
+    parentMap.set(d.id, d.parentId ?? null);
+  }
+
+  // Detect any parent cycle (including self-parent) via 3-color traversal
+  const state = new Map(); // 1 = visiting, 2 = visited
+  for (const id of parentMap.keys()) {
+    if (state.get(id) === 2) continue;
+    let cur = id;
+    const stack = [];
+    while (cur !== null && parentMap.has(cur)) {
+      const st = state.get(cur);
+      if (st === 1) {
+        return `Parent cycle detected involving deformer "${cur}"`;
+      }
+      if (st === 2) break;
+      state.set(cur, 1);
+      stack.push(cur);
+      cur = parentMap.get(cur) ?? null;
+    }
+    for (const visitedId of stack) {
+      state.set(visitedId, 2);
+    }
+  }
+
+  return null;
 }
 
 function readBody(req, maxBytes = 25 * 1024 * 1024) {
@@ -114,7 +168,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type',
     });
     res.end();
@@ -246,6 +300,77 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // Persist updated deformerTree atomically to rig.json (with .bak backup)
+  const deformerTreeMatch = url.pathname.match(/^\/api\/models\/([^/]+)\/deformer-tree$/);
+  if (req.method === 'PUT' && deformerTreeMatch) {
+    let id;
+    try {
+      id = decodeURIComponent(deformerTreeMatch[1]);
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid model id' });
+    }
+    if (id !== 'default' && !/^[a-zA-Z0-9_-]+$/.test(id)) {
+      return sendJson(res, 400, { error: 'Invalid model id' });
+    }
+
+    const baseDir = id === 'default' ? path.join(PUBLIC_DIR, 'model') : path.join(MODELS_DIR, id);
+    const rigPath = path.resolve(baseDir, 'rig.json');
+    if (!rigPath.startsWith(path.resolve(PUBLIC_DIR) + path.sep)) {
+      return sendJson(res, 400, { error: 'Invalid model path' });
+    }
+    if (!fs.existsSync(rigPath) || !fs.statSync(rigPath).isFile()) {
+      return sendJson(res, 404, { error: 'Model rig.json not found' });
+    }
+
+    let body;
+    try {
+      const raw = await readBody(req);
+      body = JSON.parse(raw);
+    } catch (err) {
+      return sendJson(res, 400, { error: `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}` });
+    }
+
+    const deformerTree = body && typeof body === 'object' ? body.deformerTree : undefined;
+    const validationError = validateDeformerTree(deformerTree);
+    if (validationError) {
+      return sendJson(res, 400, { error: validationError });
+    }
+
+    try {
+      const existingRaw = fs.readFileSync(rigPath, 'utf-8');
+      const rig = JSON.parse(existingRaw);
+
+      // Refresh backup cleanly before overwriting
+      fs.writeFileSync(`${rigPath}.bak`, existingRaw, 'utf-8');
+
+      rig.deformerTree = deformerTree;
+      const serialized = JSON.stringify(rig, null, 2);
+      const tmpPath = `${rigPath}.tmp.${process.pid}`;
+      try {
+        fs.writeFileSync(tmpPath, serialized, 'utf-8');
+        fs.renameSync(tmpPath, rigPath);
+      } catch (writeErr) {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+        throw writeErr;
+      }
+
+      return sendJson(res, 200, {
+        ok: true,
+        id,
+        savedAt: new Date().toISOString(),
+        deformerCount: deformerTree.deformers.length,
+        artMeshCount: deformerTree.artMeshes.length,
+        sizeBytes: Buffer.byteLength(serialized, 'utf-8'),
+      });
+    } catch (err) {
+      return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
   // Serve model files directly from disk (avoids Vite 6 publicFiles cache race on newly created models)
   const fileMatch = url.pathname.match(/^\/api\/models\/([^/]+)\/files\/(.+)$/);
   if ((req.method === 'GET' || req.method === 'HEAD') && fileMatch) {
@@ -315,7 +440,7 @@ const server = http.createServer(async (req, res) => {
       'Content-Disposition': `attachment; filename="${id}-live2d-parts.zip"`,
       'Access-Control-Allow-Origin': '*',
     });
-    const zipProc = spawn('zip', ['-qr', '-', '.'], { cwd: dir });
+    const zipProc = spawn('zip', ['-qr', '-', '.', '-x', '*.bak', '*.tmp.*'], { cwd: dir });
     zipProc.stdout.pipe(res);
     zipProc.on('error', () => res.end());
     return;
