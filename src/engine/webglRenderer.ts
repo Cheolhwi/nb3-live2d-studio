@@ -449,11 +449,14 @@ export class Live2DWebGLRenderer {
 
     // Physical Live2D eyelid closure:
     // 1. Sclera & iris NEVER turn ghost-transparent while open — sclera physically squashes to 0px via Stencil!
-    // 2. Only in the final 0.04..0.16 closed slit (already hidden behind dark lash thickness) does eye_closed swap in.
-    const closedVisL = 1 - smoothstep(0.04, 0.16, openL);
-    const closedVisR = 1 - smoothstep(0.04, 0.16, openR);
-    const lashVisL = smoothstep(0.03, 0.14, openL);
-    const lashVisR = smoothstep(0.03, 0.14, openR);
+    // 2. Lower lash fades cleanly before the final slit (0.10..0.24) so no double-line appears beneath closed eyes.
+    // 3. Upper lash compresses vertically onto closeY and hands off cleanly to eye_closed in [0.04, 0.12].
+    const closedVisL = 1 - smoothstep(0.04, 0.11, openL);
+    const closedVisR = 1 - smoothstep(0.04, 0.11, openR);
+    const upperLashVisL = smoothstep(0.05, 0.12, openL);
+    const upperLashVisR = smoothstep(0.05, 0.12, openR);
+    const lowerLashVisL = smoothstep(0.10, 0.24, openL);
+    const lowerLashVisR = smoothstep(0.10, 0.24, openR);
     const eyeballVisL = smoothstep(0.02, 0.08, openL);
     const eyeballVisR = smoothstep(0.02, 0.08, openR);
 
@@ -471,24 +474,42 @@ export class Live2DWebGLRenderer {
     ) {
       opacity *= eyeballVisR;
     }
-    if (id === 'eye_L_lashes_upper' || id === 'eye_L_lashes_lower') opacity *= lashVisL;
-    if (id === 'eye_R_lashes_upper' || id === 'eye_R_lashes_lower') opacity *= lashVisR;
+    if (id === 'eye_L_lashes_upper') opacity *= upperLashVisL;
+    if (id === 'eye_R_lashes_upper') opacity *= upperLashVisR;
+    if (id === 'eye_L_lashes_lower') opacity *= lowerLashVisL;
+    if (id === 'eye_R_lashes_lower') opacity *= lowerLashVisR;
     if (id === 'eye_L_starry') opacity *= starry * eyeballVisL;
     if (id === 'eye_R_starry') opacity *= starry * eyeballVisR;
 
-    const poutBlend = Math.max(
-      0,
-      Math.min(1, Math.max((mouthPucker - 0.30) * 2.2, (mouthFunnel - 0.42) * 2.1))
-    );
-    const openAlpha = Math.max(0, Math.min(1, (mouthOpen - 0.06) * 6.5));
+    // Physical Live2D Mouth Articulation:
+    // 1. Tight crisp slit-to-open swap only in [0.02, 0.09] to eliminate double-mouth ghosting.
+    // 2. Clean pout crossfade after mouth_cavity has already narrowed via mouthScaleX.
+    const closedMouthMeta = this.partMap.get('mouth_closed')?.meta;
+    const cavityMouthMeta = this.partMap.get('mouth_cavity')?.meta;
+    const mouthLineY = closedMouthMeta
+      ? closedMouthMeta.bounds.y + closedMouthMeta.bounds.h * 0.52
+      : manifest.mouthCenter[1] * H;
+    const mouthCenterX = closedMouthMeta
+      ? closedMouthMeta.bounds.x + closedMouthMeta.bounds.w * 0.5
+      : manifest.mouthCenter[0] * W;
 
-    if (id === 'mouth_closed') opacity *= Math.max(0, Math.min(1, 1 - (mouthOpen - 0.04) * 7.0));
-    if (id === 'mouth_pout') opacity *= openAlpha * poutBlend;
-    if (id === 'mouth_cavity' || id === 'mouth_tongue' || id === 'mouth_teeth' || id === 'mouth_lip_open') {
-      opacity *= openAlpha * (1 - poutBlend * 0.96);
+    const openVis = smoothstep(0.02, 0.09, mouthOpen);
+    const closedVis = 1 - smoothstep(0.02, 0.08, mouthOpen);
+    const poutDrive = Math.max(
+      0,
+      Math.min(1, Math.max((mouthPucker - 0.35) / 0.55, (mouthFunnel - 0.48) / 0.45))
+    );
+    const poutBlend = smoothstep(0.45, 0.72, poutDrive);
+
+    if (id === 'mouth_closed') opacity *= closedVis;
+    if (id === 'mouth_pout') opacity *= openVis * poutBlend;
+    if (id === 'mouth_cavity' || id === 'mouth_lip_open' || id === 'mouth_tongue' || id === 'mouth_teeth') {
+      opacity *= openVis * (1 - poutBlend);
     }
     if (id === 'mouth_teeth') {
-      opacity *= Math.max(0.18, 1 - mouthPucker * 0.65 - mouthFunnel * 0.35);
+      opacity *=
+        smoothstep(0.14, 0.32, mouthOpen) *
+        Math.max(0, 1 - mouthPucker * 0.85 - mouthFunnel * 0.55);
     }
 
     if (id === 'face_base') cheekBlush = Math.max(0, p.ParamCheek);
@@ -589,9 +610,15 @@ export class Live2DWebGLRenderer {
       }
     }
 
-    const mouthScaleX = 0.86 + mouthForm * 0.28 - mouthFunnel * 0.32 - mouthPucker * 0.38;
-    const mouthScaleY = 0.24 + mouthOpen * 0.92 + mouthFunnel * 0.24 - mouthPucker * 0.16;
+    const mouthOpenCurve = Math.pow(mouthOpen, 0.88);
+    // Shrinks physically down to a tiny 0.07 slit at mouthOpen=0 so there is ZERO snap at swap!
+    const mouthScaleY = Math.max(0.05, 0.07 + mouthOpenCurve * 0.98 + mouthFunnel * 0.14 - mouthPucker * 0.12);
+    const mouthScaleX = Math.max(0.44, 0.86 + mouthForm * 0.24 - mouthFunnel * 0.34 - mouthPucker * 0.40);
     const mouthShiftX = mouthX * 7.5;
+    const cavTopY = cavityMouthMeta
+      ? cavityMouthMeta.bounds.y + cavityMouthMeta.bounds.h * 0.16
+      : b.y + b.h * 0.16;
+    const alignShiftY = (mouthLineY - cavTopY) * (1 - mouthOpenCurve * 0.72) - 2.0 * mouthOpenCurve;
     const [expX, expY] = this.getExplodeOffset(id, explode);
 
     for (let i = 0; i < base.length; i += 2) {
@@ -633,22 +660,36 @@ export class Live2DWebGLRenderer {
         const bendParam = Math.max(-1, Math.min(1, (isLeft ? p.ParamArmLBend : p.ParamArmRBend) || 0));
         const breathSwing = (breath - 0.5) * 0.048 * (isLeft ? -1 : 1);
         const physicsSwing = p.ParamCameraSway * 0.055 + bzRad * 0.25;
-        const manualSwing = armParam * 0.58 * (isLeft ? -1 : 1);
+        // Calibrated dual-joint arm kinematics:
+        // Moderate shoulder lift (+0.62 rad -> ~60° from vertical) keeps the elbow comfortably inside the frame,
+        // while strong upward elbow hinge (+1.82 rad -> ~104°) raises the forearm & waving hand up beside her cheek!
+        const shoulderLiftRad = armParam >= 0 ? armParam * 0.62 : armParam * 0.30;
+        const manualSwing = shoulderLiftRad * (isLeft ? -1 : 1);
+        const capW = 0.72 + 0.28 * smoothstep(0.0, 0.18, v);
 
-        const tBend = Math.max(0, Math.min(1, (v - 0.38) / 0.48));
-        const wBend = tBend * tBend * (3 - 2 * tBend);
+        // Smooth elbow crease (0.32..0.54) -> rigid forearm & hand (1.0 for v>=0.54)
+        const wBend = smoothstep(0.32, 0.54, v);
         if (wBend > 0) {
-          const elbowY = b.y + b.h * 0.42;
-          const elbowX = b.x + b.w * (isLeft ? 0.44 : 0.56);
-          const bendAngle = bendParam * 0.48 * (isLeft ? -1 : 1) * wBend;
+          const elbowY = b.y + b.h * 0.46;
+          const elbowX = Math.max(
+            b.x + b.w * 0.18,
+            Math.min(b.x + b.w * 0.82, shoulderX + (isLeft ? 1 : -1) * b.w * 0.30)
+          );
+          const bendRad = bendParam >= 0 ? bendParam * 1.82 : bendParam * 0.42;
+          const bendAngle = bendRad * (isLeft ? -1 : 1) * wBend;
           [x, y] = rotate2D(x, y, elbowX, elbowY, bendAngle);
-          y -= Math.abs(bendParam) * 5.5 * wBend;
-          x += bendParam * 4.0 * (isLeft ? 1 : -1) * wBend;
-          const cuffWeight = Math.pow(Math.max(0, (v - 0.34) / 0.66), 1.4);
-          x += p.ParamBagSway * 8.0 * cuffWeight;
+          // Natural 3D foreshortening pull toward cheek/shoulder when forearm folds upward
+          if (bendParam > 0) {
+            x += (isLeft ? -1 : 1) * bendParam * 18 * wBend;
+            y -= bendParam * 8 * wBend;
+          }
         }
 
-        [x, y] = rotate2D(x, y, shoulderX, shoulderY, breathSwing + physicsSwing + manualSwing);
+        const raisedDamp = 1 - Math.max(0, armParam) * 0.7;
+        const cuffWeight = Math.pow(Math.max(0, (v - 0.34) / 0.66), 1.4);
+        x += p.ParamBagSway * 8.0 * cuffWeight * raisedDamp;
+
+        [x, y] = rotate2D(x, y, shoulderX, shoulderY, (breathSwing + physicsSwing + manualSwing) * capW);
         const [liveShX, liveShY] = evalBodyPoint(shoulderX, shoulderY, 1.0, true);
         const shRoll = bzRad * 0.52 * Math.min(1, 0.32 + 0.68 * calcUpperW(shoulderY));
         const [rxArm, ryArm] = rotate2D(x - shoulderX, y - shoulderY, 0, 0, shRoll);
@@ -792,19 +833,21 @@ export class Live2DWebGLRenderer {
         const eyeH = scleraMeta ? scleraMeta.bounds.h : 40;
         const scleraTopY = scleraMeta ? scleraMeta.bounds.y + 4 : b.y + b.h * 0.35;
         const closeY = closedMeta ? closedMeta.bounds.y + closedMeta.bounds.h * 0.54 : scleraTopY + eyeH * 0.55;
-        // Lock upper eyelash 1:1 to the exact descending top edge of sclera so it seamlessly meets closeY!
+        // Compress upper lash & eyelid crease smoothly onto closeY so it matches eye_closed with zero double-lash ghosting
         const travel = Math.max(4.0, closeY - scleraTopY);
+        const clampedOpen = Math.min(1, open);
         const closeAmt = Math.max(0, 1 - open);
         const wideAmt = Math.max(0, open - 1);
-        const dropCurve = evalBezierPath1D(u, 0.65, 1.04, 1.04, 0.65);
-        y += closeAmt * travel * dropCurve - wideAmt * (eyeH * 0.09) * dropCurve;
+        const dropCurve = evalBezierPath1D(u, 0.72, 1.0, 1.0, 0.72);
+        const compressY = 0.44 + 0.56 * clampedOpen;
+        y = closeY + (y - closeY) * compressY + closeAmt * travel * 0.48 * dropCurve - wideAmt * (eyeH * 0.09) * dropCurve;
         if (smile > 0.01) {
-          const smileArc = evalBezierPath1D(u, 0.15, -0.45, -0.45, 0.15);
-          y += smile * (eyeH * 0.06) * smileArc * Math.min(1, open);
+          const smileArc = evalBezierPath1D(u, 0.08, -0.55, -0.55, 0.08);
+          y += smile * (eyeH * 0.07) * smileArc;
         }
         const wingWeight = isLeft ? Math.pow(u, 2.2) : Math.pow(1 - u, 2.2);
-        y += p.ParamLashWiggle * 2.2 * wingWeight;
-        x += p.ParamLashWiggle * 0.8 * wingWeight * (isLeft ? 1 : -1);
+        y += p.ParamLashWiggle * 2.2 * wingWeight * clampedOpen;
+        x += p.ParamLashWiggle * 0.8 * wingWeight * (isLeft ? 1 : -1) * clampedOpen;
         const sideSign = isLeft ? 1 : -1;
         x = eyeCx + (x - eyeCx) * (1 - Math.max(0, -ax * sideSign) * 0.10);
         [x, y] = applyHeadTransform(x, y, 0.73, 0.69, 0.05);
@@ -832,8 +875,9 @@ export class Live2DWebGLRenderer {
         const eyeCx = b.x + b.w * 0.5;
         const scleraMeta = this.partMap.get(isLeft ? 'eye_L_sclera' : 'eye_R_sclera')?.meta;
         const eyeH = scleraMeta ? scleraMeta.bounds.h : 40;
-        const arch = evalBezierPath1D(u, 0.1, 1.0, 1.0, 0.1);
-        y += (0.5 - smile) * (eyeH * 0.06) * arch;
+        // Flatten into a calm neutral blink when smile=0; curve cheerfully upward when smile=1
+        const arch = evalBezierPath1D(u, 0.05, 1.0, 1.0, 0.05);
+        y += (0.68 - smile) * (eyeH * 0.085) * arch;
         const sideSign = isLeft ? 1 : -1;
         x = eyeCx + (x - eyeCx) * (1 - Math.max(0, -ax * sideSign) * 0.10);
         [x, y] = applyHeadTransform(x, y, 0.73, 0.69, 0.05);
@@ -850,40 +894,39 @@ export class Live2DWebGLRenderer {
         y -= browY * 10.0;
         [x, y] = applyHeadTransform(x, y, 0.76, 0.74, 0.05);
       } else if (id === 'mouth_closed') {
-        const cx = b.x + b.w * 0.5;
-        const cornerCurve = evalBezierPath1D(u, 1.0, -0.15, -0.15, 1.0);
-        const widthFactor = Math.max(0.45, 0.92 + mouthForm * 0.22 - mouthPucker * 0.36);
-        x = cx + (x - cx) * widthFactor + mouthShiftX;
-        y -= mouthForm * 4.5 * cornerCurve;
-        y -= mouthX * (u - 0.5) * 5.5;
+        const cornerCurve = evalBezierPath1D(u, 1.0, -0.22, -0.22, 1.0);
+        const closedScaleY = Math.max(0.55, 1 - openVis * 0.35);
+        x = mouthCenterX + (x - mouthCenterX) * mouthScaleX + mouthShiftX;
+        y = mouthLineY + (y - mouthLineY) * closedScaleY - mouthForm * 4.4 * cornerCurve;
+        y -= mouthX * (u - 0.5) * 4.0;
         [x, y] = applyHeadTransform(x, y, 0.76, 0.70, 0.05);
       } else if (id === 'mouth_pout') {
         const cx = b.x + b.w * 0.5;
         const cy = b.y + b.h * 0.5;
-        const poutScaleX = 0.72 + mouthFunnel * 0.40 - mouthPucker * 0.20;
-        const poutScaleY = 0.52 + mouthOpen * 0.68 + mouthFunnel * 0.16 - mouthPucker * 0.14;
-        x = cx + (x - cx) * poutScaleX + mouthShiftX * 0.85;
-        y = cy + (y - cy) * poutScaleY;
-        [x, y] = applyHeadTransform(x, y, 0.77, 0.71, 0.05);
+        const poutScaleX = Math.max(0.38, 0.62 + mouthFunnel * 0.38 - mouthPucker * 0.22);
+        const poutScaleY = Math.max(0.06, 0.16 + mouthOpenCurve * 0.92 + mouthFunnel * 0.16 - mouthPucker * 0.14);
+        x = mouthCenterX + (x - cx) * poutScaleX + mouthShiftX * 0.85;
+        y = mouthLineY + mouthOpenCurve * 4.0 + (y - cy) * poutScaleY;
+        [x, y] = applyHeadTransform(x, y, 0.76, 0.70, 0.05);
       } else if (id === 'mouth_cavity' || id === 'mouth_lip_open') {
-        const cx = b.x + b.w * 0.5;
-        const topY = b.y + b.h * 0.24;
-        const cornerLift = evalBezierPath1D(u, 1.0, 0.0, 0.0, 1.0) * (1 - v * 0.65);
-        x = cx + (x - cx) * Math.max(0.42, mouthScaleX) + mouthShiftX;
-        y = topY + (y - topY) * mouthScaleY - mouthForm * 4.0 * cornerLift;
-        y -= mouthX * (u - 0.5) * 4.5;
+        const cornerLift = evalBezierPath1D(u, 1.0, -0.18, -0.18, 1.0) * (1 - v * 0.55);
+        x = mouthCenterX + (x - mouthCenterX) * mouthScaleX + mouthShiftX;
+        y = cavTopY + (y - cavTopY) * mouthScaleY + alignShiftY - mouthForm * 4.4 * cornerLift;
+        y -= mouthX * (u - 0.5) * 4.0;
         [x, y] = applyHeadTransform(x, y, 0.76, 0.70, 0.05);
       } else if (id === 'mouth_teeth') {
-        const cx = b.x + b.w * 0.5;
-        const topY = b.y + b.h * 0.22;
-        x = cx + (x - cx) * Math.max(0.55, mouthScaleX * 0.92) + mouthShiftX * 0.85;
-        y = topY + (y - topY) * (0.55 + mouthOpen * 0.45) - mouthForm * 1.4;
+        x = mouthCenterX + (x - mouthCenterX) * mouthScaleX + mouthShiftX;
+        y =
+          cavTopY +
+          (y - cavTopY) * Math.min(1.0, 0.35 + mouthOpenCurve * 0.68) +
+          alignShiftY -
+          mouthForm * 1.8 * (1 - Math.abs(u - 0.5) * 1.4);
+        y -= mouthX * (u - 0.5) * 4.0;
         [x, y] = applyHeadTransform(x, y, 0.76, 0.70, 0.05);
       } else if (id === 'mouth_tongue') {
-        const cx = b.x + b.w * 0.5;
-        const topY = b.y + b.h * 0.15;
-        x = cx + (x - cx) * Math.max(0.5, mouthScaleX * 0.95) + mouthShiftX * 0.8;
-        y = topY + (y - topY) * (0.38 + mouthOpen * 0.8) + mouthOpen * 3.0 + mouthPucker * 2.0;
+        x = mouthCenterX + (x - mouthCenterX) * mouthScaleX + mouthShiftX;
+        y = cavTopY + (y - cavTopY) * mouthScaleY + alignShiftY + mouthOpenCurve * 1.8;
+        y -= mouthX * (u - 0.5) * 4.0;
         [x, y] = applyHeadTransform(x, y, 0.76, 0.70, 0.05);
       } else if (id === 'hair_side_R' || id === 'hair_side_L') {
         const isLeft = id === 'hair_side_L';
