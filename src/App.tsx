@@ -56,8 +56,9 @@ export default function App() {
   const [hasServerKey, setHasServerKey] = useState<boolean>(false);
 
   const [view, setView] = useState<AppView>('stage');
+  const [leftPanelOpen, setLeftPanelOpen] = useState<boolean>(true);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
-  const [inspectorTab, setInspectorTab] = useState<'mood' | 'params' | 'layers' | 'physics'>('mood');
+  const [inspectorTab, setInspectorTab] = useState<'params' | 'layers' | 'physics'>('params');
   const [activeParamGroup, setActiveParamGroup] = useState<ParamGroupId>('head');
 
   // Layer search & Solo inspection
@@ -465,43 +466,27 @@ export default function App() {
   }, [manifest, layerQuery]);
 
   return (
-    <div className="flex w-screen h-screen overflow-hidden bg-paper text-[var(--ink)] select-none">
+    <div className="flex flex-col w-screen h-screen overflow-hidden bg-paper text-[var(--ink)] select-none">
       {/* Brief Splash Hairline Intro */}
       <div className={`splash-overlay ${splashDone ? 'is-done' : ''}`}>
         <div className="splash-line" style={{ transform: `scaleY(${splashScale})` }} />
       </div>
 
-      {/* LEFT SIDEBAR: Clear Hierarchy, Prominent Upload CTA & Scalable Model Library */}
-      <aside className="w-[216px] shrink-0 h-full border-r border-[var(--line)] bg-paper flex flex-col justify-between z-20">
-        <div className="flex flex-col min-h-0 overflow-y-auto">
-          {/* Brand */}
-          <div className="px-5 pt-5 pb-4 border-b border-[var(--line)]">
-            <div className="text-[14px] font-bold tracking-[-0.01em] text-[var(--ink)]">NB3 / L2D</div>
-            <div className="text-[11px] text-[var(--grey)] mt-0.5">Live2D 自动拆件工作台</div>
+      {/* TOP SWISS HEADER BAR: Brand, View Navigation, Scalable Model Library & Upload CTA */}
+      <header className="h-12 shrink-0 w-full border-b border-[var(--line)] bg-paper px-4 flex items-center justify-between gap-3 z-30">
+        {/* Left: Brand + Primary Navigation */}
+        <div className="flex items-center gap-4 min-w-0">
+          <div className="flex items-baseline gap-2 shrink-0">
+            <span className="text-[14px] font-bold tracking-[-0.01em] text-[var(--ink)]">NB3 / L2D</span>
+            <span className="hidden xl:inline text-[11px] text-[var(--muted)]">自动拆件工作台</span>
           </div>
 
-          {/* Primary Action CTA: Upload ANY character */}
-          <div className="p-4 border-b border-[var(--line)]">
-            <button
-              onClick={() => setView('decompose')}
-              className={`w-full h-9 px-3 text-[12px] font-medium cursor-pointer transition-opacity flex items-center justify-center gap-1.5 ${
-                view === 'decompose'
-                  ? 'bg-[var(--soft)] text-[var(--ink)] border border-[var(--ink)]'
-                  : 'bg-[var(--ink)] text-white hover:opacity-85'
-              }`}
-            >
-              <span>+</span>
-              <span>上传立绘自动拆件</span>
-            </button>
-          </div>
-
-          {/* Primary Navigation */}
-          <nav className="py-2 border-b border-[var(--line)]" aria-label="Views">
+          <nav className="flex items-center h-12 border-l border-[var(--line)] pl-3 gap-1" aria-label="Views">
             {(
               [
-                { id: 'stage', label: '实时舞台预览', badge: 'WebGL2' },
-                { id: 'parts', label: '拆件部件图鉴', badge: String(manifest?.parts.length ?? 0) },
-                { id: 'decompose', label: '自动拆件流水线', badge: 'NB3' },
+                { id: 'stage', label: '实时舞台', badge: '' },
+                { id: 'parts', label: '部件图鉴', badge: String(manifest?.parts.length ?? 0) },
+                { id: 'decompose', label: '自动拆件', badge: 'NB3' },
               ] as const
             ).map((item) => {
               const active = view === item.id;
@@ -509,361 +494,114 @@ export default function App() {
                 <button
                   key={item.id}
                   onClick={() => setView(item.id)}
-                  className={`w-full h-9 px-5 flex items-center justify-between text-[13px] cursor-pointer transition-colors relative ${
-                    active
-                      ? 'bg-[var(--soft)] text-[var(--ink)] font-bold'
-                      : 'text-[var(--grey)] hover:text-[var(--ink)] hover:bg-[var(--soft)]/60'
+                  className={`h-12 px-2.5 flex items-center gap-1.5 text-[12px] cursor-pointer transition-colors relative whitespace-nowrap ${
+                    active ? 'text-[var(--ink)] font-bold' : 'text-[var(--grey)] hover:text-[var(--ink)]'
                   }`}
                 >
-                  {active && <span className="absolute left-0 top-0 bottom-0 w-[2px] bg-[var(--ink)]" />}
                   <span>{item.label}</span>
-                  <span className="num text-[11px] font-normal text-[var(--grey)]">{item.badge}</span>
+                  {item.badge && <span className="num text-[10px] font-normal text-[var(--muted)]">{item.badge}</span>}
+                  {active && <span className="absolute bottom-0 left-2 right-2 h-[2px] bg-[var(--ink)]" />}
                 </button>
               );
             })}
           </nav>
-
-          {/* Scalable Model Library Selector (supports unlimited uploaded models) */}
-          <div className="p-4 border-b border-[var(--line)] space-y-2.5">
-            <div className="flex items-baseline justify-between text-[11px]">
-              <span className="text-[var(--grey)]">当前角色模型</span>
-              <span className="num text-[var(--muted)]">共 {models.length} 个</span>
-            </div>
-
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-11 shrink-0 bg-[var(--soft)] border border-[var(--line)] flex items-center justify-center overflow-hidden p-0.5">
-                <img
-                  src={activeMasterThumb}
-                  alt={activeModel?.name ?? 'model'}
-                  className="max-w-full max-h-full object-contain"
-                />
-              </div>
-              <select
-                value={activeRigUrl}
-                onChange={(e) => {
-                  setActiveRigUrl(e.target.value);
-                  if (view === 'decompose') setView('stage');
-                }}
-                className="flex-1 min-w-0 h-9 px-2 bg-[var(--soft)] border border-[var(--line)] hover:border-[var(--ink)] focus:border-[var(--ink)] focus:outline-none text-[12px] text-[var(--ink)] cursor-pointer"
-              >
-                {models.map((m) => (
-                  <option key={m.rigUrl} value={m.rigUrl}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Stage Quick Controls */}
-          <div className="p-4 space-y-4">
-            <div>
-              <div className="text-[11px] text-[var(--grey)] mb-2">互动模式</div>
-              <div className="grid grid-cols-3 border border-[var(--line)]">
-                {(
-                  [
-                    { id: 'cursor', label: '跟随' },
-                    { id: 'demo', label: '演示' },
-                    { id: 'manual', label: '手动' },
-                  ] as const
-                ).map(({ id, label }, idx) => (
-                  <button
-                    key={id}
-                    onClick={() => {
-                      setMode(id);
-                      if (view !== 'stage') setView('stage');
-                    }}
-                    className={`h-8 text-[12px] cursor-pointer transition-colors ${
-                      idx > 0 ? 'border-l border-[var(--line)]' : ''
-                    } ${
-                      mode === id
-                        ? 'bg-[var(--ink)] text-white font-medium'
-                        : 'bg-paper text-[var(--grey)] hover:text-[var(--ink)] hover:bg-[var(--soft)]'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <div className="text-[11px] text-[var(--grey)] mb-2">画布与导出</div>
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  onClick={() => {
-                    if (view !== 'stage') setView('stage');
-                    setRenderOptions((o) => ({ ...o, explode: o.explode > 0.1 ? 0 : 0.72 }));
-                  }}
-                  className={`h-8 px-2 border text-[12px] cursor-pointer transition-colors ${
-                    renderOptions.explode > 0.05
-                      ? 'border-[var(--ink)] bg-[var(--ink)] text-white font-medium'
-                      : 'border-[var(--line)] text-[var(--ink)] hover:border-[var(--ink)]'
-                  }`}
-                >
-                  拆件展开
-                </button>
-                <button
-                  onClick={() => {
-                    if (view !== 'stage') setView('stage');
-                    setRenderOptions((o) => ({ ...o, showMeshWireframe: !o.showMeshWireframe }));
-                  }}
-                  className={`h-8 px-2 border text-[12px] cursor-pointer transition-colors ${
-                    renderOptions.showMeshWireframe
-                      ? 'border-[var(--ink)] bg-[var(--ink)] text-white font-medium'
-                      : 'border-[var(--line)] text-[var(--ink)] hover:border-[var(--ink)]'
-                  }`}
-                >
-                  网格线框
-                </button>
-                <button
-                  onClick={() => {
-                    const order: RenderOptions['backgroundStyle'][] = ['paper', 'soft', 'grid', 'dark'];
-                    setRenderOptions((o) => ({
-                      ...o,
-                      backgroundStyle: order[(order.indexOf(o.backgroundStyle) + 1) % order.length],
-                    }));
-                  }}
-                  className="h-8 px-2 border border-[var(--line)] text-[12px] text-[var(--ink)] hover:border-[var(--ink)] cursor-pointer transition-colors"
-                >
-                  背景:{' '}
-                  {renderOptions.backgroundStyle === 'paper'
-                    ? '纯白'
-                    : renderOptions.backgroundStyle === 'soft'
-                      ? '浅灰'
-                      : renderOptions.backgroundStyle === 'grid'
-                        ? '透明'
-                        : '暗色'}
-                </button>
-                <button
-                  onClick={handleReset}
-                  className="h-8 px-2 border border-[var(--line)] text-[12px] text-[var(--ink)] hover:border-[var(--ink)] cursor-pointer transition-colors"
-                >
-                  重置全部
-                </button>
-                <button
-                  onClick={handleSnapshot}
-                  className="h-8 px-2 border border-[var(--line)] text-[12px] text-[var(--ink)] hover:border-[var(--ink)] cursor-pointer transition-colors"
-                >
-                  导出快照
-                </button>
-                {activeModel?.zipUrl ? (
-                  <a
-                    href={activeModel.zipUrl}
-                    className="h-8 px-2 border border-[var(--line)] text-[12px] text-[var(--ink)] hover:border-[var(--ink)] flex items-center justify-center transition-colors"
-                  >
-                    下载 ZIP
-                  </a>
-                ) : (
-                  <button
-                    onClick={() => setView('parts')}
-                    className="h-8 px-2 border border-[var(--line)] text-[12px] text-[var(--ink)] hover:border-[var(--ink)] cursor-pointer transition-colors"
-                  >
-                    单件下载
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
         </div>
 
-        {/* Footer status */}
-        <div className="px-5 py-3 border-t border-[var(--line)] flex items-center justify-between text-[11px] text-[var(--grey)]">
-          <span>NB3 / L2D</span>
-          <span className="num">{fps} FPS</span>
-        </div>
-      </aside>
-
-      {/* CENTER WORKSPACE (Flex-1 — Guaranteed zero overlap with left/right sidebars!) */}
-      <main className="flex-1 min-w-0 h-full relative overflow-hidden">
-        {/* Persistent WebGL2 Stage Canvas */}
-        <div
-          className={`absolute inset-0 ${bgClass} transition-opacity duration-300 ${
-            view === 'stage' ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
-          }`}
-        >
-          <canvas
-            ref={canvasRef}
-            className="w-full h-full block cursor-grab active:cursor-grabbing"
-            onMouseMove={(e) => {
-              if (!dragRef.current.active) return;
-              const rect = e.currentTarget.getBoundingClientRect();
-              const dx = ((e.clientX - dragRef.current.startX) / rect.width) * 2;
-              const dy = -((e.clientY - dragRef.current.startY) / rect.height) * 2;
-              setRenderOptions((o) => ({
-                ...o,
-                panX: dragRef.current.panX + dx,
-                panY: dragRef.current.panY + dy,
-              }));
-            }}
-            onMouseDown={(e) => {
-              dragRef.current = {
-                active: true,
-                startX: e.clientX,
-                startY: e.clientY,
-                panX: renderOptions.panX,
-                panY: renderOptions.panY,
-              };
-            }}
-            onMouseUp={() => {
-              dragRef.current.active = false;
-            }}
-            onMouseLeave={() => {
-              dragRef.current.active = false;
-            }}
-            onDoubleClick={() => {
-              setRenderOptions((o) => ({ ...o, zoom: 0.94, panX: 0, panY: 0, explode: 0 }));
-            }}
-            onWheel={(e) => {
-              const delta = -e.deltaY * 0.0011;
-              setRenderOptions((o) => ({
-                ...o,
-                zoom: Math.max(0.45, Math.min(2.6, o.zoom + delta)),
-              }));
-            }}
-          />
-
-          {/* Top-Left Minimal Sliding Title */}
-          <div className="absolute top-5 left-6 z-10 pointer-events-none">
-            <div className="title-clip">
-              <p
-                key={`name-${activeModel?.name}`}
-                className="title-slide text-[14px] font-bold tracking-[-0.01em]"
-                style={{ color: isDarkCanvas ? '#ffffff' : 'var(--ink)' }}
-              >
-                {activeModel?.name ?? 'NB3 / L2D'}
-              </p>
-            </div>
-            <div className="title-clip">
-              <p
-                key={`expr-${activeExprObj.id}-${soloPartId}`}
-                className="title-slide text-[11px] text-[var(--grey)] num"
-              >
-                {soloPartId
-                  ? `独显部件: ${soloPartId}`
-                  : `${activeExprObj.nameZh} · ${manifest?.parts.length ?? 0} 个部件`}
-              </p>
-            </div>
-          </div>
-
-          {/* Top-Right Inspector Toggle & Solo Exit */}
-          <div className="absolute top-5 right-6 z-10 flex items-center gap-2">
-            {soloPartId && (
-              <button
-                onClick={() => setSoloPartId(null)}
-                className="h-8 px-3 bg-[var(--ink)] text-white text-[12px] cursor-pointer hover:opacity-85"
-              >
-                退出独显
-              </button>
-            )}
-            <button
-              onClick={() => setInspectorOpen((o) => !o)}
-              className="h-8 px-3 bg-paper border border-[var(--line)] hover:border-[var(--ink)] text-[12px] text-[var(--ink)] cursor-pointer transition-colors"
-            >
-              {inspectorOpen ? '收起参数栏 →' : '← 展开参数栏'}
-            </button>
-          </div>
-
-          {/* Bottom-Center Ergonomic Zoom & Canvas Hint Bar */}
-          <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-10 flex items-center whitespace-nowrap bg-paper border border-[var(--line)] text-[12px] text-[var(--ink)]">
-            <button
-              onClick={() => setRenderOptions((o) => ({ ...o, zoom: Math.max(0.45, o.zoom - 0.12) }))}
-              className="w-8 h-8 shrink-0 hover:bg-[var(--soft)] cursor-pointer border-r border-[var(--line)]"
-              title="缩小"
-            >
-              −
-            </button>
-            <span className="px-3 num text-[11px] text-[var(--grey)] shrink-0">
-              {Math.round(renderOptions.zoom * 100)}%
-            </span>
-            <button
-              onClick={() => setRenderOptions((o) => ({ ...o, zoom: Math.min(2.6, o.zoom + 0.12) }))}
-              className="w-8 h-8 shrink-0 hover:bg-[var(--soft)] cursor-pointer border-l border-[var(--line)]"
-              title="放大"
-            >
-              +
-            </button>
-            <button
-              onClick={() => setRenderOptions((o) => ({ ...o, zoom: 0.94, panX: 0, panY: 0 }))}
-              className="px-3 h-8 shrink-0 hover:bg-[var(--soft)] cursor-pointer border-l border-[var(--line)] text-[11px] text-[var(--grey)] hover:text-[var(--ink)]"
-            >
-              适配视角
-            </button>
-            <span className="hidden xl:inline px-3 border-l border-[var(--line)] text-[11px] text-[var(--muted)]">
-              拖拽平移 · 滚轮缩放 · 双击复原
-            </span>
-          </div>
-        </div>
-
-        {/* Parts Browser View (Grid / Accordion Strip / Index Table) */}
-        {view === 'parts' && manifest && (
-          <div className="absolute inset-0 z-10">
-            <PartsStripView
-              parts={manifest.parts}
-              modelName={activeModel?.name ?? manifest.modelName}
-              zipUrl={activeModel?.zipUrl}
-              onBackToStage={() => setView('stage')}
+        {/* Center: Scalable Model Selector */}
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-6 h-8 shrink-0 bg-[var(--soft)] border border-[var(--line)] flex items-center justify-center overflow-hidden p-0.5">
+            <img
+              src={activeMasterThumb}
+              alt={activeModel?.name ?? 'model'}
+              className="max-w-full max-h-full object-contain"
             />
           </div>
-        )}
+          <select
+            value={activeRigUrl}
+            onChange={(e) => {
+              setActiveRigUrl(e.target.value);
+              if (view === 'decompose') setView('stage');
+            }}
+            className="w-[160px] lg:w-[210px] h-8 px-2 bg-[var(--soft)] border border-[var(--line)] hover:border-[var(--ink)] focus:border-[var(--ink)] focus:outline-none text-[12px] text-[var(--ink)] cursor-pointer truncate"
+            title={activeModel?.name}
+          >
+            {models.map((m) => (
+              <option key={m.rigUrl} value={m.rigUrl}>
+                {m.name} ({m.partCount})
+              </option>
+            ))}
+          </select>
+          {activeModel?.zipUrl && (
+            <a
+              href={activeModel.zipUrl}
+              className="hidden lg:inline-flex h-8 px-2.5 border border-[var(--line)] text-[11px] text-[var(--ink)] hover:border-[var(--ink)] items-center whitespace-nowrap transition-colors"
+            >
+              ZIP
+            </a>
+          )}
+        </div>
 
-        {/* Auto-Decompose View */}
-        {view === 'decompose' && (
-          <div className="absolute inset-0 z-10">
-            <AutoDecomposeView
-              serverOnline={serverOnline}
-              hasServerKey={hasServerKey}
-              onBackToStage={() => setView('stage')}
-              onCompleted={(newModel) => {
-                const entry: ModelEntry = {
-                  id: newModel.id,
-                  name: newModel.name,
-                  rigUrl: newModel.rigUrl,
-                  partCount: newModel.partCount,
-                  isDemo: false,
-                  zipUrl: newModel.zipUrl,
-                };
-                setModels((prev) => [entry, ...prev.filter((m) => m.rigUrl !== entry.rigUrl)]);
-                setActiveRigUrl(entry.rigUrl);
-              }}
-            />
-          </div>
-        )}
-      </main>
-
-      {/* RIGHT INSPECTOR PANEL (Clean Flexbox pane — never clips character!) */}
-      {view === 'stage' && inspectorOpen && (
-        <aside className="hidden md:flex flex-col w-[308px] shrink-0 h-full border-l border-[var(--line)] bg-paper z-20">
-          {/* 4 Clear Tabs */}
-          <div className="grid grid-cols-4 border-b border-[var(--line)] shrink-0">
+        {/* Right: Tracking Mode + Primary Upload CTA + FPS */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="hidden sm:grid grid-cols-3 border border-[var(--line)]">
             {(
               [
-                { id: 'mood', label: '表情' },
-                { id: 'params', label: '参数' },
-                { id: 'layers', label: '图层' },
-                { id: 'physics', label: '物理' },
+                { id: 'cursor', label: '跟随' },
+                { id: 'demo', label: '演示' },
+                { id: 'manual', label: '手动' },
               ] as const
-            ).map(({ id, label }) => {
-              const active = inspectorTab === id;
-              return (
-                <button
-                  key={id}
-                  onClick={() => setInspectorTab(id)}
-                  className={`h-11 text-[12px] cursor-pointer relative transition-colors ${
-                    active
-                      ? 'text-[var(--ink)] font-bold'
-                      : 'text-[var(--grey)] hover:text-[var(--ink)] hover:bg-[var(--soft)]/60'
-                  }`}
-                >
-                  {label}
-                  {active && <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[var(--ink)]" />}
-                </button>
-              );
-            })}
+            ).map(({ id, label }, idx) => (
+              <button
+                key={id}
+                onClick={() => {
+                  setMode(id);
+                  if (view !== 'stage') setView('stage');
+                }}
+                className={`h-8 px-2.5 text-[11px] cursor-pointer transition-colors ${
+                  idx > 0 ? 'border-l border-[var(--line)]' : ''
+                } ${
+                  mode === id
+                    ? 'bg-[var(--ink)] text-white font-medium'
+                    : 'bg-paper text-[var(--grey)] hover:text-[var(--ink)] hover:bg-[var(--soft)]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
-          {/* TAB 1: MOOD (Sampled Palette + Expressions + AIUEO + Explode) */}
-          {inspectorTab === 'mood' && (
+          <button
+            onClick={() => setView('decompose')}
+            className={`h-8 px-3 text-[12px] font-medium cursor-pointer transition-opacity flex items-center gap-1 whitespace-nowrap ${
+              view === 'decompose'
+                ? 'bg-[var(--soft)] text-[var(--ink)] border border-[var(--ink)]'
+                : 'bg-[var(--ink)] text-white hover:opacity-85'
+            }`}
+          >
+            <span>+</span>
+            <span>上传立绘拆件</span>
+          </button>
+
+          <span className="hidden xl:inline num text-[11px] text-[var(--muted)] w-12 text-right">{fps} FPS</span>
+        </div>
+      </header>
+
+      {/* BODY WORKSPACE: Left Expression Dock + Center Stage + Right Inspector */}
+      <div className="flex flex-1 min-h-0 w-full overflow-hidden">
+        {/* LEFT EXPRESSION & FORM PANEL (Palette + Expressions + AIUEO + Explode) */}
+        {view === 'stage' && leftPanelOpen && (
+          <aside className="hidden md:flex flex-col w-[292px] shrink-0 h-full border-r border-[var(--line)] bg-paper z-20">
+            <div className="h-10 px-5 border-b border-[var(--line)] flex items-center justify-between shrink-0">
+              <span className="text-[12px] font-bold text-[var(--ink)]">表情与形态</span>
+              <button
+                onClick={() => setLeftPanelOpen(false)}
+                className="text-[11px] text-[var(--grey)] hover:text-[var(--ink)] cursor-pointer"
+                title="收起表情栏"
+              >
+                ← 收起
+              </button>
+            </div>
+
             <div className="flex-1 overflow-y-auto p-5 space-y-6">
               {/* Sampled 5-Swatch Palette (click to copy hex!) */}
               {palette.length > 0 && (
@@ -977,9 +715,244 @@ export default function App() {
                 </div>
               </div>
             </div>
-          )}
+          </aside>
+        )}
 
-          {/* TAB 2: PARAMS */}
+        {/* CENTER WORKSPACE (Flex-1 — Guaranteed zero overlap with left/right sidebars!) */}
+        <main className="flex-1 min-w-0 h-full relative overflow-hidden">
+        {/* Persistent WebGL2 Stage Canvas */}
+        <div
+          className={`absolute inset-0 ${bgClass} transition-opacity duration-300 ${
+            view === 'stage' ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <canvas
+            ref={canvasRef}
+            className="w-full h-full block cursor-grab active:cursor-grabbing"
+            onMouseMove={(e) => {
+              if (!dragRef.current.active) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const dx = ((e.clientX - dragRef.current.startX) / rect.width) * 2;
+              const dy = -((e.clientY - dragRef.current.startY) / rect.height) * 2;
+              setRenderOptions((o) => ({
+                ...o,
+                panX: dragRef.current.panX + dx,
+                panY: dragRef.current.panY + dy,
+              }));
+            }}
+            onMouseDown={(e) => {
+              dragRef.current = {
+                active: true,
+                startX: e.clientX,
+                startY: e.clientY,
+                panX: renderOptions.panX,
+                panY: renderOptions.panY,
+              };
+            }}
+            onMouseUp={() => {
+              dragRef.current.active = false;
+            }}
+            onMouseLeave={() => {
+              dragRef.current.active = false;
+            }}
+            onDoubleClick={() => {
+              setRenderOptions((o) => ({ ...o, zoom: 0.94, panX: 0, panY: 0, explode: 0 }));
+            }}
+            onWheel={(e) => {
+              const delta = -e.deltaY * 0.0011;
+              setRenderOptions((o) => ({
+                ...o,
+                zoom: Math.max(0.45, Math.min(2.6, o.zoom + delta)),
+              }));
+            }}
+          />
+
+          {/* Top-Left Minimal Sliding Title + Left Panel Re-open Button */}
+          <div className="absolute top-5 left-5 z-10 flex items-start gap-3">
+            {!leftPanelOpen && (
+              <button
+                onClick={() => setLeftPanelOpen(true)}
+                className="h-8 px-3 bg-paper border border-[var(--line)] hover:border-[var(--ink)] text-[12px] text-[var(--ink)] cursor-pointer transition-colors"
+              >
+                表情栏 →
+              </button>
+            )}
+            <div className="pointer-events-none">
+              <div className="title-clip">
+                <p
+                  key={`name-${activeModel?.name}`}
+                  className="title-slide text-[14px] font-bold tracking-[-0.01em]"
+                  style={{ color: isDarkCanvas ? '#ffffff' : 'var(--ink)' }}
+                >
+                  {activeModel?.name ?? 'NB3 / L2D'}
+                </p>
+              </div>
+              <div className="title-clip">
+                <p
+                  key={`expr-${activeExprObj.id}-${soloPartId}`}
+                  className="title-slide text-[11px] text-[var(--grey)] num"
+                >
+                  {soloPartId
+                    ? `独显部件: ${soloPartId}`
+                    : `${activeExprObj.nameZh} · ${manifest?.parts.length ?? 0} 个部件`}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Top-Right Inspector Toggle & Solo Exit */}
+          <div className="absolute top-5 right-5 z-10 flex items-center gap-2">
+            {soloPartId && (
+              <button
+                onClick={() => setSoloPartId(null)}
+                className="h-8 px-3 bg-[var(--ink)] text-white text-[12px] cursor-pointer hover:opacity-85"
+              >
+                退出独显
+              </button>
+            )}
+            <button
+              onClick={() => setInspectorOpen((o) => !o)}
+              className="h-8 px-3 bg-paper border border-[var(--line)] hover:border-[var(--ink)] text-[12px] text-[var(--ink)] cursor-pointer transition-colors"
+            >
+              {inspectorOpen ? '收起参数栏 →' : '← 展开参数栏'}
+            </button>
+          </div>
+
+          {/* Bottom-Center Ergonomic Zoom & Canvas Utility Bar */}
+          <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-10 flex items-center whitespace-nowrap bg-paper border border-[var(--line)] text-[12px] text-[var(--ink)]">
+            <button
+              onClick={() => setRenderOptions((o) => ({ ...o, zoom: Math.max(0.45, o.zoom - 0.12) }))}
+              className="w-8 h-8 shrink-0 hover:bg-[var(--soft)] cursor-pointer border-r border-[var(--line)]"
+              title="缩小"
+            >
+              −
+            </button>
+            <span className="px-2.5 num text-[11px] text-[var(--grey)] shrink-0">
+              {Math.round(renderOptions.zoom * 100)}%
+            </span>
+            <button
+              onClick={() => setRenderOptions((o) => ({ ...o, zoom: Math.min(2.6, o.zoom + 0.12) }))}
+              className="w-8 h-8 shrink-0 hover:bg-[var(--soft)] cursor-pointer border-l border-[var(--line)]"
+              title="放大"
+            >
+              +
+            </button>
+            <button
+              onClick={() => setRenderOptions((o) => ({ ...o, zoom: 0.94, panX: 0, panY: 0 }))}
+              className="px-2.5 h-8 shrink-0 hover:bg-[var(--soft)] cursor-pointer border-l border-[var(--line)] text-[11px] text-[var(--grey)] hover:text-[var(--ink)]"
+            >
+              适配
+            </button>
+            <button
+              onClick={() => setRenderOptions((o) => ({ ...o, showMeshWireframe: !o.showMeshWireframe }))}
+              className={`px-2.5 h-8 shrink-0 cursor-pointer border-l border-[var(--line)] text-[11px] transition-colors ${
+                renderOptions.showMeshWireframe
+                  ? 'bg-[var(--ink)] text-white'
+                  : 'text-[var(--grey)] hover:text-[var(--ink)] hover:bg-[var(--soft)]'
+              }`}
+            >
+              网格
+            </button>
+            <button
+              onClick={() => {
+                const order: RenderOptions['backgroundStyle'][] = ['paper', 'soft', 'grid', 'dark'];
+                setRenderOptions((o) => ({
+                  ...o,
+                  backgroundStyle: order[(order.indexOf(o.backgroundStyle) + 1) % order.length],
+                }));
+              }}
+              className="px-2.5 h-8 shrink-0 hover:bg-[var(--soft)] cursor-pointer border-l border-[var(--line)] text-[11px] text-[var(--grey)] hover:text-[var(--ink)]"
+            >
+              {renderOptions.backgroundStyle === 'paper'
+                ? '纯白'
+                : renderOptions.backgroundStyle === 'soft'
+                  ? '浅灰'
+                  : renderOptions.backgroundStyle === 'grid'
+                    ? '透明'
+                    : '暗色'}
+            </button>
+            <button
+              onClick={handleSnapshot}
+              className="px-2.5 h-8 shrink-0 hover:bg-[var(--soft)] cursor-pointer border-l border-[var(--line)] text-[11px] text-[var(--grey)] hover:text-[var(--ink)]"
+            >
+              快照
+            </button>
+            <button
+              onClick={handleReset}
+              className="px-2.5 h-8 shrink-0 hover:bg-[var(--soft)] cursor-pointer border-l border-[var(--line)] text-[11px] text-[var(--grey)] hover:text-[var(--ink)]"
+            >
+              重置
+            </button>
+          </div>
+        </div>
+
+        {/* Parts Browser View (Grid / Accordion Strip / Index Table) */}
+        {view === 'parts' && manifest && (
+          <div className="absolute inset-0 z-10">
+            <PartsStripView
+              parts={manifest.parts}
+              modelName={activeModel?.name ?? manifest.modelName}
+              zipUrl={activeModel?.zipUrl}
+              onBackToStage={() => setView('stage')}
+            />
+          </div>
+        )}
+
+        {/* Auto-Decompose View */}
+        {view === 'decompose' && (
+          <div className="absolute inset-0 z-10">
+            <AutoDecomposeView
+              serverOnline={serverOnline}
+              hasServerKey={hasServerKey}
+              onBackToStage={() => setView('stage')}
+              onCompleted={(newModel) => {
+                const entry: ModelEntry = {
+                  id: newModel.id,
+                  name: newModel.name,
+                  rigUrl: newModel.rigUrl,
+                  partCount: newModel.partCount,
+                  isDemo: false,
+                  zipUrl: newModel.zipUrl,
+                };
+                setModels((prev) => [entry, ...prev.filter((m) => m.rigUrl !== entry.rigUrl)]);
+                setActiveRigUrl(entry.rigUrl);
+              }}
+            />
+          </div>
+        )}
+      </main>
+
+      {/* RIGHT INSPECTOR PANEL (Params / Layers / Physics — mirrors Left Expression Panel) */}
+      {view === 'stage' && inspectorOpen && (
+        <aside className="hidden md:flex flex-col w-[292px] shrink-0 h-full border-l border-[var(--line)] bg-paper z-20">
+          {/* 3 Clear Tabs */}
+          <div className="grid grid-cols-3 border-b border-[var(--line)] shrink-0">
+            {(
+              [
+                { id: 'params', label: '参数' },
+                { id: 'layers', label: '图层' },
+                { id: 'physics', label: '物理' },
+              ] as const
+            ).map(({ id, label }) => {
+              const active = inspectorTab === id;
+              return (
+                <button
+                  key={id}
+                  onClick={() => setInspectorTab(id)}
+                  className={`h-10 text-[12px] cursor-pointer relative transition-colors ${
+                    active
+                      ? 'text-[var(--ink)] font-bold'
+                      : 'text-[var(--grey)] hover:text-[var(--ink)] hover:bg-[var(--soft)]/60'
+                  }`}
+                >
+                  {label}
+                  {active && <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[var(--ink)]" />}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* TAB 1: PARAMS */}
           {inspectorTab === 'params' && (
             <div className="flex-1 flex flex-col min-h-0">
               <div className="px-4 py-3 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2">
@@ -1214,6 +1187,7 @@ export default function App() {
           )}
         </aside>
       )}
+      </div>
 
       {/* Floating Hover .peek Preview for Right Layers Tab */}
       <div
