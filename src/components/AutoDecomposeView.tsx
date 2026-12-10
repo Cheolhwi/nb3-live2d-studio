@@ -397,7 +397,7 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
 
             <div className="pt-4 border-t border-[var(--line)] flex items-center justify-between gap-3">
               <span className="text-[11px] text-[var(--grey)]">
-                预计耗时约 4–5 分钟（内置 4 req/min 限流保护与断点续传）
+                预计耗时约 5–6 分钟（串行节流 ≤ 4 req/min，内置 429 自动退避与断点续传）
               </span>
               <button
                 onClick={handleStart}
@@ -447,9 +447,9 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
                         ? '已完成'
                         : st === 'running'
                           ? '生成中...'
-                          : st === 'retrying'
-                            ? '防放大重试...'
-                            : '等待'}
+                        : st === 'retrying'
+                          ? '限流/重试中...'
+                          : '等待'}
                     </div>
                   </div>
                 );

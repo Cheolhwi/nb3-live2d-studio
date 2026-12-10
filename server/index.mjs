@@ -7,6 +7,7 @@
  *   GET  /api/models              -> list default + user-decomposed models
  *   POST /api/decompose           -> upload front image (base64 data URL) & start async NB3 pipeline
  *   GET  /api/jobs/:id/events     -> Server-Sent Events live progress stream
+ *   GET  /api/models/:id/files/*  -> serve model rig.json / parts/*.png / master_front.png directly (no Vite publicFiles lag)
  *   GET  /api/models/:id/zip      -> download all decomposed RGBA parts + rig.json as a .zip archive
  */
 
@@ -78,10 +79,11 @@ function listAvailableModels() {
       if (fs.existsSync(rigPath)) {
         try {
           const m = JSON.parse(fs.readFileSync(rigPath, 'utf-8'));
+          const isBuiltIn = dirName === 'katana_girl';
           list.push({
             id: dirName,
             name: m.modelName || dirName,
-            rigUrl: `./models/${dirName}/rig.json`,
+            rigUrl: isBuiltIn ? `./models/${dirName}/rig.json` : `/api/models/${dirName}/files/rig.json`,
             partCount: m.parts?.length ?? 0,
             zipUrl: `/api/models/${dirName}/zip`,
           });
@@ -156,7 +158,6 @@ const server = http.createServer(async (req, res) => {
       const jobDir = path.join(JOBS_TMP_DIR, jobId);
       const targetModelDir = path.join(MODELS_DIR, jobId);
       fs.mkdirSync(jobDir, { recursive: true });
-      fs.mkdirSync(targetModelDir, { recursive: true });
 
       const mime = imageDataUrl.slice(5, imageDataUrl.indexOf(';'));
       const ext = mime.includes('jpeg') || mime.includes('jpg') ? '.jpg' : mime.includes('webp') ? '.webp' : '.png';
@@ -172,7 +173,7 @@ const server = http.createServer(async (req, res) => {
       };
       jobs.set(jobId, job);
 
-      // Run async decomposition in background
+      // Run async decomposition in background (strict concurrency=1 + sliding-window 4 req/min rate limit)
       runAutoDecompose({
         inputPath,
         outDir: jobDir,
@@ -180,12 +181,14 @@ const server = http.createServer(async (req, res) => {
         apiUrl: apiUrl || process.env.NB3_API_URL,
         modelName,
         alreadyFront: Boolean(alreadyFront),
-        concurrency: 3,
+        concurrency: 1,
         srcPrefix: `./models/${jobId}/parts`,
         onProgress: (ev) => broadcast(job, ev),
       })
         .then((manifest) => {
-          // Copy generated model/ into public/models/<jobId>/ so Vite serves it immediately
+          // Copy generated model/ into public/models/<jobId>/ and serve via /api/models/<jobId>/files/*
+          // so Vite 6's async publicFiles watcher cache never causes a 404/HTML fallback!
+          fs.mkdirSync(targetModelDir, { recursive: true });
           fs.cpSync(path.join(jobDir, 'model'), targetModelDir, { recursive: true });
           const verifySrc = path.join(jobDir, 'verify', 'verify_universal.png');
           if (fs.existsSync(verifySrc)) {
@@ -195,7 +198,7 @@ const server = http.createServer(async (req, res) => {
           broadcast(job, {
             stage: 'complete',
             jobId,
-            rigUrl: `./models/${jobId}/rig.json`,
+            rigUrl: `/api/models/${jobId}/files/rig.json`,
             zipUrl: `/api/models/${jobId}/zip`,
             partCount: manifest.parts.length,
             modelName: manifest.modelName,
@@ -240,6 +243,62 @@ const server = http.createServer(async (req, res) => {
     }
     job.clients.add(res);
     req.on('close', () => job.clients.delete(res));
+    return;
+  }
+
+  // Serve model files directly from disk (avoids Vite 6 publicFiles cache race on newly created models)
+  const fileMatch = url.pathname.match(/^\/api\/models\/([^/]+)\/files\/(.+)$/);
+  if ((req.method === 'GET' || req.method === 'HEAD') && fileMatch) {
+    const id = decodeURIComponent(fileMatch[1]);
+    const relPath = decodeURIComponent(fileMatch[2]);
+    if (id.includes('..') || id.includes('/') || relPath.includes('..')) {
+      return sendJson(res, 400, { error: 'Invalid path' });
+    }
+    const baseDir = id === 'default' ? path.join(PUBLIC_DIR, 'model') : path.join(MODELS_DIR, id);
+    const fullPath = path.resolve(baseDir, relPath);
+    if (!fullPath.startsWith(path.resolve(baseDir) + path.sep) || !fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+      return sendJson(res, 404, { error: 'File not found' });
+    }
+
+    if (relPath === 'rig.json') {
+      const manifest = JSON.parse(fs.readFileSync(fullPath, 'utf-8'));
+      if (Array.isArray(manifest.parts)) {
+        manifest.parts = manifest.parts.map((p) => {
+          const fileName = path.basename(String(p.src || ''));
+          return fileName ? { ...p, src: `/api/models/${encodeURIComponent(id)}/files/parts/${encodeURIComponent(fileName)}` } : p;
+        });
+      }
+      const body = JSON.stringify(manifest);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(req.method === 'HEAD' ? undefined : body);
+      return;
+    }
+
+    const ext = path.extname(fullPath).toLowerCase();
+    const mime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.jpg' || ext === '.jpeg'
+          ? 'image/jpeg'
+          : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.json'
+              ? 'application/json; charset=utf-8'
+              : 'application/octet-stream';
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Cache-Control': 'no-cache',
+      'Access-Control-Allow-Origin': '*',
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    fs.createReadStream(fullPath).pipe(res);
     return;
   }
 

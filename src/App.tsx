@@ -188,9 +188,20 @@ export default function App() {
 
     async function init() {
       try {
-        const res = await fetch(activeRigUrl);
+        let res = await fetch(activeRigUrl, { cache: 'no-cache' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as RigManifest;
+        let ct = res.headers.get('content-type') || '';
+        // Guard against Vite static publicFiles watcher lag returning index.html fallback
+        if (ct.includes('text/html')) {
+          await new Promise((r) => setTimeout(r, 450));
+          res = await fetch(activeRigUrl, { cache: 'no-cache' });
+          ct = res.headers.get('content-type') || '';
+        }
+        const rawText = await res.text();
+        if (rawText.trimStart().startsWith('<')) {
+          throw new Error(`模型清单尚未就绪（返回了 HTML 页面，请刷新或重选模型）: ${activeRigUrl}`);
+        }
+        const data = JSON.parse(rawText) as RigManifest;
         if (cancelled) return;
         setManifest(data);
         setSplashScale(0.75);
@@ -1227,8 +1238,28 @@ export default function App() {
       </div>
 
       {loadError && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-paper/95 text-[var(--ink)]">
-          加载模型失败: {loadError}
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-white/90 p-6">
+          <div className="max-w-md w-full bg-paper border border-[var(--ink)] p-5 space-y-3 text-[13px] text-[var(--ink)]">
+            <div className="font-bold">加载模型失败</div>
+            <div className="text-[12px] text-[var(--grey)] break-all">{loadError}</div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--line)]">
+              <button
+                onClick={() => {
+                  setLoadError(null);
+                  setActiveRigUrl('./model/rig.json');
+                }}
+                className="h-8 px-3 border border-[var(--line)] text-[12px] hover:border-[var(--ink)] cursor-pointer"
+              >
+                切回默认模型
+              </button>
+              <button
+                onClick={() => setLoadError(null)}
+                className="h-8 px-3.5 bg-[var(--ink)] text-white text-[12px] hover:opacity-85 cursor-pointer"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

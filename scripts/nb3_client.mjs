@@ -48,7 +48,9 @@ export async function callNb3({
   imageSize = '2K',
   model = process.env.NB3_MODEL || DEFAULT_MODEL,
   responseFormat = 'binary',
-  retries = 3,
+  retries = 5,
+  beforeAttempt,
+  onRetry,
 }) {
   const rawKey = (process.env.NB3_API_KEY || '').trim().replace(/^Bearer\s+/i, '');
   const apiUrl = process.env.NB3_API_URL || DEFAULT_API_URL;
@@ -80,6 +82,8 @@ export async function callNb3({
   let lastErr;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
+      await beforeAttempt?.(attempt);
+
       const res = await fetch(apiUrl, {
         method: 'POST',
         headers: {
@@ -94,6 +98,10 @@ export async function callNb3({
         const errText = await res.text();
         const err = new Error(`HTTP ${res.status}: ${errText.slice(0, 400)}`);
         err.status = res.status;
+        const retryAfter = res.headers.get('retry-after');
+        if (retryAfter && /^\d+$/.test(retryAfter.trim())) {
+          err.retryAfterMs = parseInt(retryAfter.trim(), 10) * 1000;
+        }
         throw err;
       }
 
@@ -119,8 +127,19 @@ export async function callNb3({
       lastErr = err;
       if (attempt < retries) {
         const is429 = err.status === 429 || String(err.message).includes('HTTP 429');
-        const delayMs = is429 ? 18000 * attempt : 2500 * attempt;
-        console.warn(`[NB3] Attempt ${attempt} failed (${err.message}), retrying in ${Math.round(delayMs / 1000)}s...`);
+        const delayMs = is429
+          ? Math.max(err.retryAfterMs || 0, 20000 + (attempt - 1) * 15000)
+          : 3000 * attempt;
+        const waitSec = Math.round(delayMs / 1000);
+        console.warn(`[NB3] Attempt ${attempt}/${retries} failed (${err.message}), retrying in ${waitSec}s...`);
+        await onRetry?.({
+          attempt,
+          maxAttempts: retries,
+          delayMs,
+          is429,
+          status: err.status,
+          message: err.message,
+        });
         await new Promise((r) => setTimeout(r, delayMs));
       }
     }

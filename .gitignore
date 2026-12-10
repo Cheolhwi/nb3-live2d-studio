@@ -7,3 +7,4 @@ dist/
 !.env.example
 .jobs/
 assets/raw/
+public/models/char_*/

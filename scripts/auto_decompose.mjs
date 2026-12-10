@@ -198,8 +198,10 @@ export async function runAutoDecompose({
   apiUrl,
   modelName = 'Custom NB3 Character',
   alreadyFront = true,
-  concurrency = 2,
-  minIntervalMs = 15500,
+  concurrency = 1,
+  minIntervalMs = 16800,
+  maxPerMinute = 4,
+  windowMs = 66000,
   resume = true,
   srcPrefix = './model/parts',
   onProgress,
@@ -217,14 +219,47 @@ export async function runAutoDecompose({
 
   const totalSteps = UNIVERSAL_LAYERS.length + 2; // Master + 16 layers + Python rig build
   let completed = 0;
-  let lastReqStart = 0;
 
-  // Rate-limit friendly pacing gate (keeps comfortably under 4 req/min)
-  const paceGate = async () => {
-    const now = Date.now();
-    const wait = Math.max(0, lastReqStart + minIntervalMs - now);
-    lastReqStart = now + wait;
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  // Strict serialized sliding-window + minimum-spacing rate limiter.
+  // Keeps EVERY NB3 attempt (including internal retries) safely below 4 req/min.
+  const requestTimestamps = [];
+  let cooldownUntil = 0;
+  let gateChain = Promise.resolve();
+
+  const paceGate = () => {
+    const run = gateChain.then(async () => {
+      while (true) {
+        const now = Date.now();
+        while (requestTimestamps.length > 0 && now - requestTimestamps[0] >= windowMs) {
+          requestTimestamps.shift();
+        }
+        let waitMs = 0;
+        if (cooldownUntil > now) {
+          waitMs = Math.max(waitMs, cooldownUntil - now);
+        }
+        if (requestTimestamps.length > 0) {
+          const sinceLast = now - requestTimestamps[requestTimestamps.length - 1];
+          if (sinceLast < minIntervalMs) {
+            waitMs = Math.max(waitMs, minIntervalMs - sinceLast);
+          }
+        }
+        if (requestTimestamps.length >= maxPerMinute) {
+          const windowUnlock = requestTimestamps[0] + windowMs + 500 - now;
+          waitMs = Math.max(waitMs, windowUnlock);
+        }
+        if (waitMs <= 0) {
+          requestTimestamps.push(Date.now());
+          return;
+        }
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+    });
+    gateChain = run.catch(() => {});
+    return run;
+  };
+
+  const notifyRateLimit = (delayMs) => {
+    cooldownUntil = Math.max(cooldownUntil, Date.now() + delayMs);
   };
 
   const emit = (payload) => {
@@ -238,23 +273,34 @@ export async function runAutoDecompose({
       completed += 1;
       emit({ stage: 'master', layerId: 'master_front', status: 'done', message: '复用已有正面基准图 (checkpoint resume)...' });
     } else {
-      emit({ stage: 'master', layerId: 'master_front', message: 'Stage 1: 正在生成纯品红抠像背景正面基准图...' });
-      await paceGate();
+      emit({ stage: 'master', layerId: 'master_front', status: 'running', message: 'Stage 1: 正在生成纯品红抠像背景正面基准图...' });
       const { buffer: masterBuf } = await callNb3({
         mode: 'img2img',
         imagePath: inputPath,
         prompt: alreadyFront ? MASTER_FROM_FRONT_PROMPT : MASTER_FROM_ANY_POSE_PROMPT,
         aspectRatio: '3:4',
         imageSize: '2K',
+        beforeAttempt: paceGate,
+        onRetry: ({ attempt, maxAttempts, delayMs, is429 }) => {
+          if (is429) notifyRateLimit(delayMs);
+          emit({
+            stage: 'master',
+            layerId: 'master_front',
+            status: 'retrying',
+            message: is429
+              ? `正面基准图触发 API 频率限制 (429)，冷却 ${Math.round(delayMs / 1000)}s 后重试 (${attempt}/${maxAttempts})...`
+              : `正面基准图请求失败，${Math.round(delayMs / 1000)}s 后重试 (${attempt}/${maxAttempts})...`,
+          });
+        },
       });
       fs.writeFileSync(masterPath, masterBuf);
       completed += 1;
-      emit({ stage: 'master', layerId: 'master_front', status: 'done', message: '正面基准图生成完成，启动 16 组部件隔离...' });
+      emit({ stage: 'master', layerId: 'master_front', status: 'done', message: '正面基准图生成完成，按 4 req/min 节流顺序执行 16 组部件隔离...' });
     }
 
-    // Stage 2: Parallel universal layer isolation with automatic anti-zoom QA retry & checkpoint resume
+    // Stage 2: Rate-limited universal layer isolation with automatic anti-zoom QA retry & checkpoint resume
     const queue = [...UNIVERSAL_LAYERS];
-    const workers = Array.from({ length: Math.max(1, Math.min(concurrency, 3)) }, async () => {
+    const workers = Array.from({ length: Math.max(1, Math.min(concurrency, 2)) }, async () => {
       while (queue.length > 0) {
         const spec = queue.shift();
         const layerPath = path.join(rawDir, `${spec.id}.png`);
@@ -274,13 +320,24 @@ export async function runAutoDecompose({
               ? spec.prompt
               : `${spec.prompt} CRITICAL CORRECTION: Your previous output zoomed in or kept extra regions! You MUST preserve the EXACT 1:1 full 3:4 canvas scale where the isolated part occupies ONLY its tiny original bounding box and >=92% of the canvas is solid #FF00FF magenta!`;
 
-          await paceGate();
           const { buffer } = await callNb3({
             mode: 'img2img',
             imagePath: masterPath,
             prompt,
             aspectRatio: '3:4',
             imageSize: '2K',
+            beforeAttempt: paceGate,
+            onRetry: ({ attempt: rAttempt, maxAttempts, delayMs, is429 }) => {
+              if (is429) notifyRateLimit(delayMs);
+              emit({
+                stage: 'layers',
+                layerId: spec.id,
+                status: 'retrying',
+                message: is429
+                  ? `${spec.label} 触发 API 频率限制 (429)，冷却 ${Math.round(delayMs / 1000)}s 后重试 (${rAttempt}/${maxAttempts})...`
+                  : `${spec.label} 请求异常，${Math.round(delayMs / 1000)}s 后重试 (${rAttempt}/${maxAttempts})...`,
+              });
+            },
           });
           fs.writeFileSync(layerPath, buffer);
 
@@ -343,7 +400,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(im
   const modelName = getArg('--name', 'Custom NB3 Character');
   const srcPrefix = getArg('--src-prefix', './model/parts');
   const alreadyFront = args.includes('--already-front');
-  const concurrency = parseInt(getArg('--concurrency', '3'), 10);
+  const concurrency = parseInt(getArg('--concurrency', '1'), 10);
 
   if (!inputPath) {
     console.error('Usage: NB3_API_KEY="..." node scripts/auto_decompose.mjs --input front.png --out-dir ./out [--already-front]');
