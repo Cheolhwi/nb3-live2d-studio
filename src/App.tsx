@@ -343,43 +343,49 @@ export default function App() {
         }
       }
 
-      const working: ParamValues = { ...paramsRef.current };
+      // Official Live2D Cubism Update Order:
+      // 1) Base Expression -> 2) Motion Timeline -> 3) Additive Drag/Cursor Look -> 4) CubismBreath & EyeBlink -> 5) Physics3 -> 6) Pose & Render
+      const basePose: ParamValues = { ...paramsRef.current };
       const t = now / 1000;
-      const motionActive = motionPlayerRef.current.isPlaying();
-      const targetCursorScale = motionActive ? 0.3 : 1;
+      const motionResult = motionPlayerRef.current.apply(dt, basePose);
+      const effectiveParams: ParamValues = { ...motionResult.params };
+
+      const targetCursorScale = motionResult.active ? 0.18 : 1;
       cursorHeadBodyScale += (targetCursorScale - cursorHeadBodyScale) * (1 - Math.exp(-8 * dt));
+
+      const clampVal = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
       if (modeRef.current === 'cursor') {
         const cAlpha = 1 - Math.exp(-8.5 * dt);
         cursorSmooth.x += (pointerNormRef.current.x - cursorSmooth.x) * cAlpha;
         cursorSmooth.y += (pointerNormRef.current.y - cursorSmooth.y) * cAlpha;
-        working.ParamAngleX = cursorSmooth.x * 22 * cursorHeadBodyScale;
-        working.ParamAngleY = -cursorSmooth.y * 16 * cursorHeadBodyScale;
-        working.ParamAngleZ = -cursorSmooth.x * 7.5 * cursorHeadBodyScale;
-        working.ParamBodyAngleX = cursorSmooth.x * 9 * cursorHeadBodyScale;
-        working.ParamBodyAngleZ = -cursorSmooth.x * 4.5 * cursorHeadBodyScale;
-        working.ParamEyeBallX = cursorSmooth.x * 0.88;
-        working.ParamEyeBallY = -cursorSmooth.y * 0.72;
-      } else if (modeRef.current === 'demo') {
-        working.ParamAngleX = Math.sin(t * 0.85) * 16 + Math.sin(t * 0.37) * 5;
-        working.ParamAngleY = Math.sin(t * 0.62 + 0.5) * 10;
-        working.ParamAngleZ = Math.sin(t * 0.72 + 1.1) * 9;
-        working.ParamBodyAngleX = Math.sin(t * 0.85 - 0.35) * 8;
-        working.ParamBodyAngleZ = Math.sin(t * 0.72 + 0.7) * 5;
-        working.ParamEyeBallX = Math.sin(t * 1.15) * 0.65;
-        working.ParamEyeBallY = Math.sin(t * 0.82) * 0.35;
+        effectiveParams.ParamAngleX = clampVal(effectiveParams.ParamAngleX + cursorSmooth.x * 22 * cursorHeadBodyScale, -30, 30);
+        effectiveParams.ParamAngleY = clampVal(effectiveParams.ParamAngleY - cursorSmooth.y * 16 * cursorHeadBodyScale, -30, 30);
+        effectiveParams.ParamAngleZ = clampVal(effectiveParams.ParamAngleZ - cursorSmooth.x * 7.5 * cursorHeadBodyScale, -30, 30);
+        effectiveParams.ParamBodyAngleX = clampVal(effectiveParams.ParamBodyAngleX + cursorSmooth.x * 9 * cursorHeadBodyScale, -15, 15);
+        effectiveParams.ParamBodyAngleZ = clampVal(effectiveParams.ParamBodyAngleZ - cursorSmooth.x * 4.5 * cursorHeadBodyScale, -12, 12);
+        const gazeScale = motionResult.drivesEyes ? 0.22 : 1.0;
+        effectiveParams.ParamEyeBallX = clampVal(effectiveParams.ParamEyeBallX + cursorSmooth.x * 0.88 * gazeScale, -1, 1);
+        effectiveParams.ParamEyeBallY = clampVal(effectiveParams.ParamEyeBallY - cursorSmooth.y * 0.72 * gazeScale, -1, 1);
+      } else if (modeRef.current === 'demo' && !motionResult.active) {
+        effectiveParams.ParamAngleX = Math.sin(t * 0.85) * 16 + Math.sin(t * 0.37) * 5;
+        effectiveParams.ParamAngleY = Math.sin(t * 0.62 + 0.5) * 10;
+        effectiveParams.ParamAngleZ = Math.sin(t * 0.72 + 1.1) * 9;
+        effectiveParams.ParamBodyAngleX = Math.sin(t * 0.85 - 0.35) * 8;
+        effectiveParams.ParamBodyAngleZ = Math.sin(t * 0.72 + 0.7) * 5;
+        effectiveParams.ParamEyeBallX = Math.sin(t * 1.15) * 0.65;
+        effectiveParams.ParamEyeBallY = Math.sin(t * 0.82) * 0.35;
       }
 
-      const motionResult = motionPlayerRef.current.apply(dt, working);
-      const effectiveParams = motionResult.params;
-
       const allowAutoBlink = modeRef.current !== 'manual';
+      const allowMicroIdlePose = modeRef.current !== 'manual' && !motionResult.active;
       const solved = physicsRef.current.update(
         dt,
         effectiveParams,
         physicsConfigRef.current,
         allowAutoBlink && !motionResult.drivesEyes,
-        !motionResult.drivesBreath
+        !motionResult.drivesBreath,
+        allowMicroIdlePose
       );
       liveParamsRef.current = solved;
 

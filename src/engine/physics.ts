@@ -98,23 +98,35 @@ export class Live2DPhysicsEngine {
     input: ParamValues,
     config: PhysicsConfig,
     allowAutoBlink: boolean,
-    allowAutoBreath = true
+    allowAutoBreath = true,
+    allowMicroIdlePose = true
   ): ParamValues {
     const dt = Math.min(Math.max(dtRaw, 0.001), 0.05);
     this.elapsed += dt;
     const out: ParamValues = { ...input };
 
-    // 1. Natural breathing cycle (smoothly yields to choreographed motion breath)
+    // 1. Official Live2D CubismBreath (5 mutually incommensurate periods so idle never looks frozen or repetitive)
     const targetBreathWeight = config.breathEnabled && allowAutoBreath ? 1 : 0;
     const breathAlpha = 1 - Math.exp(-10 * dt);
     this.autoBreathWeight += (targetBreathWeight - this.autoBreathWeight) * breathAlpha;
     if (config.breathEnabled && this.autoBreathWeight > 0.001) {
-      const wave = 0.5 + 0.5 * Math.sin(this.elapsed * 1.8 * config.breathSpeed);
-      const idleBreath = Math.min(1, Math.max(0, wave * Math.min(1.4, config.breathAmp)));
+      const t = this.elapsed * config.breathSpeed;
+      const amp = Math.min(1.4, config.breathAmp);
+      const TWO_PI = Math.PI * 2;
+      const breathWave = 0.5 + 0.5 * Math.sin((TWO_PI * t) / 3.2345);
+      const idleBreath = Math.min(1, Math.max(0, breathWave * amp));
       out.ParamBreath = out.ParamBreath + (idleBreath - out.ParamBreath) * this.autoBreathWeight;
+
+      if (allowMicroIdlePose) {
+        const w = this.autoBreathWeight * Math.min(1.2, amp);
+        out.ParamAngleX = Math.max(-30, Math.min(30, out.ParamAngleX + Math.sin((TWO_PI * t) / 6.5345) * 1.4 * w));
+        out.ParamAngleY = Math.max(-30, Math.min(30, out.ParamAngleY + Math.sin((TWO_PI * t) / 3.5345) * 0.9 * w));
+        out.ParamAngleZ = Math.max(-30, Math.min(30, out.ParamAngleZ + Math.sin((TWO_PI * t) / 5.5345) * 1.2 * w));
+        out.ParamBodyAngleX = Math.max(-15, Math.min(15, out.ParamBodyAngleX + Math.sin((TWO_PI * t) / 15.5345) * 0.7 * w));
+      }
     }
 
-    // 2. Organic auto-blink with occasional cute double-blink
+    // 2. Official Live2D CubismEyeBlink 3-phase curve (brisk close 0.10s -> crisp hold 0.05s -> slower open 0.15s)
     if (config.autoBlink && allowAutoBlink) {
       if (this.blinkPhase < 0) {
         this.blinkTimer -= dt;
@@ -122,20 +134,28 @@ export class Live2DPhysicsEngine {
           this.blinkPhase = 0;
           const isDouble = Math.random() < 0.16;
           const jitter = 0.65 + Math.random() * 0.7;
-          this.blinkTimer = isDouble ? 0.28 : Math.max(1.2, config.blinkInterval * jitter);
+          this.blinkTimer = isDouble ? 0.34 : Math.max(1.4, config.blinkInterval * jitter);
         }
       } else {
-        const blinkDuration = 0.19;
+        const blinkDuration = 0.30;
         this.blinkPhase += dt / blinkDuration;
         if (this.blinkPhase >= 1) {
           this.blinkPhase = -1;
         } else {
           const p = this.blinkPhase;
-          const closed =
-            p < 0.36
-              ? Math.sin((p / 0.36) * (Math.PI / 2))
-              : Math.cos(((p - 0.36) / 0.64) * (Math.PI / 2));
-          const mult = Math.max(0, 1 - closed);
+          let mult = 1;
+          if (p < 0.33) {
+            // Brisk Flat-S close (~100ms)
+            const u = p / 0.33;
+            mult = 1 - u * u * (3 - 2 * u);
+          } else if (p < 0.50) {
+            // Crisp closed hold (~50ms) so eye_closed cleanly registers without flicker
+            mult = 0;
+          } else {
+            // 1.5x slower cushioned reopen (~150ms)
+            const u = (p - 0.50) / 0.50;
+            mult = u * u * (3 - 2 * u);
+          }
           out.ParamEyeLOpen *= mult;
           out.ParamEyeROpen *= mult;
         }
