@@ -370,6 +370,7 @@ export class Live2DWebGLRenderer {
     const by = p.ParamBodyAngleY / 10;
     const bzRad = (p.ParamBodyAngleZ * Math.PI) / 180;
     const breath = p.ParamBreath;
+    const bodyOffsetY = Math.max(-1, Math.min(1, p.ParamBodyOffsetY || 0));
 
     const bodyPivotX = W * 0.5;
     const bodyPivotY = H * 0.88;
@@ -392,8 +393,13 @@ export class Live2DWebGLRenderer {
       let ny = yIn - by * 8.5 * uw * depthParallax - (applyBreathLift ? breath * 7.2 * uw : 0);
       const relX = nx - bodyPivotX;
       nx = bodyPivotX + relX * (1 - Math.abs(bx) * 0.05 * uw);
+      const stretchY = 1 + bodyOffsetY * 0.024;
+      const squashX = 1 - bodyOffsetY * 0.015;
+      nx = bodyPivotX + (nx - bodyPivotX) * squashX;
+      ny = bodyPivotY + (ny - bodyPivotY) * stretchY;
       const rollTheta = bzRad * 0.52 * Math.min(1, 0.32 + 0.68 * uw);
-      return rotate2D(nx, ny, bodyPivotX, bodyPivotY, rollTheta);
+      const [rx, ry] = rotate2D(nx, ny, bodyPivotX, bodyPivotY, rollTheta);
+      return [rx, ry - bodyOffsetY * 38];
     };
 
     const [liveNeckBaseX, liveNeckBaseY] = evalBodyPoint(neckBase0X, neckBase0Y, 1.0, true);
@@ -623,12 +629,25 @@ export class Live2DWebGLRenderer {
         const isLeft = id === 'arm_L';
         const shoulderX = part.meta.pivot[0] * W;
         const shoulderY = part.meta.pivot[1] * H;
-        const armParam = isLeft ? p.ParamArmL : p.ParamArmR;
+        const armParam = Math.max(-1, Math.min(1, (isLeft ? p.ParamArmL : p.ParamArmR) || 0));
+        const bendParam = Math.max(-1, Math.min(1, (isLeft ? p.ParamArmLBend : p.ParamArmRBend) || 0));
         const breathSwing = (breath - 0.5) * 0.048 * (isLeft ? -1 : 1);
         const physicsSwing = p.ParamCameraSway * 0.055 + bzRad * 0.25;
-        const manualSwing = armParam * 0.25 * (isLeft ? -1 : 1);
-        const cuffWeight = Math.pow(v, 1.6);
-        x += p.ParamBagSway * 8.0 * cuffWeight;
+        const manualSwing = armParam * 0.58 * (isLeft ? -1 : 1);
+
+        const tBend = Math.max(0, Math.min(1, (v - 0.38) / 0.48));
+        const wBend = tBend * tBend * (3 - 2 * tBend);
+        if (wBend > 0) {
+          const elbowY = b.y + b.h * 0.42;
+          const elbowX = b.x + b.w * (isLeft ? 0.44 : 0.56);
+          const bendAngle = bendParam * 0.48 * (isLeft ? -1 : 1) * wBend;
+          [x, y] = rotate2D(x, y, elbowX, elbowY, bendAngle);
+          y -= Math.abs(bendParam) * 5.5 * wBend;
+          x += bendParam * 4.0 * (isLeft ? 1 : -1) * wBend;
+          const cuffWeight = Math.pow(Math.max(0, (v - 0.34) / 0.66), 1.4);
+          x += p.ParamBagSway * 8.0 * cuffWeight;
+        }
+
         [x, y] = rotate2D(x, y, shoulderX, shoulderY, breathSwing + physicsSwing + manualSwing);
         const [liveShX, liveShY] = evalBodyPoint(shoulderX, shoulderY, 1.0, true);
         const shRoll = bzRad * 0.52 * Math.min(1, 0.32 + 0.68 * calcUpperW(shoulderY));

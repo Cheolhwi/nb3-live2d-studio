@@ -27,6 +27,9 @@ export type ParamId =
   | 'ParamBodyAngleZ'
   | 'ParamArmL'
   | 'ParamArmR'
+  | 'ParamBodyOffsetY'
+  | 'ParamArmLBend'
+  | 'ParamArmRBend'
   | 'ParamBreath'
   // Physics3 Multi-Stage Pendulum Outputs
   | 'ParamHairFront'
@@ -138,6 +141,64 @@ export interface RenderOptions {
   explode: number; // 0..1 exploded part-separation view
 }
 
+export type EasingType =
+  | 'linear'
+  | 'easeInOut'
+  | 'easeOut'
+  | 'easeIn'
+  | 'backOut'
+  | 'smooth'
+  | 'cubicOut'
+  | 'cubicIn';
+
+export interface MotionKeyframe {
+  t: number;
+  v: number;
+  ease?: EasingType;
+}
+
+export interface CubismSegment {
+  type: 0 | 1 | 2 | 3; // 0=Linear, 1=Bezier, 2=Stepped, 3=InverseStepped
+  t0: number;
+  v0: number;
+  t1: number;
+  v1: number;
+  cx1?: number;
+  cy1?: number;
+  cx2?: number;
+  cy2?: number;
+}
+
+export interface MotionTrack {
+  param: ParamId;
+  mode?: 'override' | 'add';
+  keyframes: MotionKeyframe[];
+  cubismSegments?: CubismSegment[];
+  fadeIn?: number;
+  fadeOut?: number;
+}
+
+export interface MotionClip {
+  id: string;
+  name: string;
+  nameZh: string;
+  description: string;
+  duration: number;
+  fadeIn: number;
+  fadeOut: number;
+  tracks: MotionTrack[];
+  source?: 'builtin' | 'motion3';
+}
+
+export interface MotionPlaybackState {
+  playing: boolean;
+  activeClipId: string | null;
+  queueIds: string[];
+  queueIndex: number;
+  progress: number;
+  loop: boolean;
+}
+
 export const PARAM_DEFINITIONS: ParamDefinition[] = [
   // Head
   { id: 'ParamAngleX', label: 'Angle X', labelZh: '左右转 (X)', group: 'head', min: -30, max: 30, defaultValue: 0, step: 0.5, unit: '°' },
@@ -176,6 +237,9 @@ export const PARAM_DEFINITIONS: ParamDefinition[] = [
   { id: 'ParamBodyAngleZ', label: 'Body Z', labelZh: '身体倾斜', group: 'body', min: -12, max: 12, defaultValue: 0, step: 0.5, unit: '°' },
   { id: 'ParamArmL', label: 'Left Arm', labelZh: '左臂摆动', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
   { id: 'ParamArmR', label: 'Right Arm', labelZh: '右臂摆动', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
+  { id: 'ParamBodyOffsetY', label: 'Body Bounce Y', labelZh: '身体起伏', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
+  { id: 'ParamArmLBend', label: 'Left Forearm Bend', labelZh: '左前臂微弯', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
+  { id: 'ParamArmRBend', label: 'Right Forearm Bend', labelZh: '右前臂微弯', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
   { id: 'ParamBreath', label: 'Breath', labelZh: '呼吸', group: 'body', min: 0, max: 1, defaultValue: 0.5, step: 0.01 },
 
   // Physics Outputs

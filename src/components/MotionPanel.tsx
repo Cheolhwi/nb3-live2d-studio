@@ -1,0 +1,255 @@
+import { useMemo, useRef, useState } from 'react';
+import type { MotionClip, MotionPlaybackState } from '../types/live2d';
+
+export interface MotionPanelProps {
+  motions: MotionClip[];
+  playback: MotionPlaybackState;
+  draftQueue: string[];
+  onPlaySingle: (clipId: string) => void;
+  onPlayQueue: (clipIds: string[]) => void;
+  onPlayDefaultCombo: () => void;
+  onToggleLoop: () => void;
+  onStop: () => void;
+  onAddToQueue: (clipId: string) => void;
+  onRemoveFromQueue: (index: number) => void;
+  onClearQueue: () => void;
+  onImportMotion3Files?: (files: FileList) => Promise<{ imported: number; error?: string }>;
+}
+
+export function MotionPanel({
+  motions,
+  playback,
+  draftQueue,
+  onPlaySingle,
+  onPlayQueue,
+  onPlayDefaultCombo,
+  onToggleLoop,
+  onStop,
+  onAddToQueue,
+  onRemoveFromQueue,
+  onClearQueue,
+  onImportMotion3Files,
+}: MotionPanelProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importHint, setImportHint] = useState<string | null>(null);
+  const motionById = useMemo(() => {
+    const map = new Map<string, MotionClip>();
+    for (const m of motions) {
+      map.set(m.id, m);
+    }
+    return map;
+  }, [motions]);
+
+  const clampedProgress = Math.max(0, Math.min(100, Math.round(playback.progress * 100)));
+
+  const statusText = playback.playing
+    ? playback.queueIds.length > 1
+      ? `连播 ${playback.queueIndex + 1}/${playback.queueIds.length}`
+      : `播放中 ${clampedProgress}%`
+    : `${motions.length} 套`;
+
+  return (
+    <div>
+      {/* Header Row */}
+      <div className="flex items-center justify-between gap-2 mb-2.5">
+        <div className="flex items-baseline gap-1.5 min-w-0">
+          <span className="text-[11px] text-[var(--grey)] shrink-0">动作触发</span>
+          <span
+            className={`num text-[11px] truncate ${
+              playback.playing ? 'text-[var(--ink)] font-medium' : 'text-[var(--muted)]'
+            }`}
+          >
+            {statusText}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleLoop}
+            aria-pressed={playback.loop}
+            className={`h-6 px-2 border text-[11px] leading-none cursor-pointer transition-colors ${
+              playback.loop
+                ? 'bg-[var(--ink)] text-white border-[var(--ink)]'
+                : 'bg-paper text-[var(--grey)] border-[var(--line)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
+            }`}
+          >
+            循环
+          </button>
+          <button
+            type="button"
+            onClick={onStop}
+            disabled={!playback.playing}
+            className={`h-6 px-2 border text-[11px] leading-none transition-colors ${
+              playback.playing
+                ? 'bg-paper text-[var(--ink)] border-[var(--line)] hover:border-[var(--ink)] hover:bg-[var(--soft)] cursor-pointer'
+                : 'bg-paper text-[var(--grey)] border-[var(--line)] opacity-35 cursor-default'
+            }`}
+          >
+            停止
+          </button>
+        </div>
+      </div>
+
+      {/* 2-Column Motion Grid */}
+      <div className="grid grid-cols-2 gap-1.5">
+        {motions.map((motion) => {
+          const isActive = playback.playing && playback.activeClipId === motion.id;
+          return (
+            <div
+              key={motion.id}
+              className={`h-8 border flex overflow-hidden relative transition-colors ${
+                isActive
+                  ? 'border-[var(--ink)] bg-[var(--ink)] text-white'
+                  : 'border-[var(--line)] bg-paper text-[var(--ink)] hover:border-[var(--ink)]'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => onPlaySingle(motion.id)}
+                title={`${motion.description} (${motion.duration.toFixed(1)}s)`}
+                className={`flex-1 min-w-0 px-2 text-left text-[12px] truncate cursor-pointer relative transition-colors ${
+                  isActive
+                    ? 'bg-[var(--ink)] text-white font-medium'
+                    : 'bg-paper text-[var(--ink)] hover:bg-[var(--soft)]'
+                }`}
+              >
+                {motion.nameZh}
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 bottom-0 h-[2px] bg-white/60 pointer-events-none"
+                    style={{ width: `${clampedProgress}%` }}
+                  />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => onAddToQueue(motion.id)}
+                title="加入串联队列"
+                aria-label={`将${motion.nameZh}加入串联队列`}
+                className={`w-6 shrink-0 border-l flex items-center justify-center text-[11px] cursor-pointer transition-colors ${
+                  isActive
+                    ? 'border-white/20 bg-[var(--ink)] text-white/80 hover:text-white hover:bg-white/10'
+                    : 'border-[var(--line)] bg-paper text-[var(--grey)] hover:bg-[var(--soft)] hover:text-[var(--ink)]'
+                }`}
+              >
+                +
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Chained Sequence Bar */}
+      <div className="flex items-center gap-1.5 mt-2">
+        {draftQueue.length > 0 ? (
+          <>
+            <button
+              type="button"
+              onClick={() => onPlayQueue(draftQueue)}
+              className="flex-1 h-7 px-2.5 border border-[var(--ink)] bg-[var(--ink)] text-white text-[11px] font-medium cursor-pointer hover:opacity-85 transition-opacity num"
+            >
+              串联播放 ({draftQueue.length})
+            </button>
+            <button
+              type="button"
+              onClick={onClearQueue}
+              className="h-7 px-2 border border-[var(--line)] bg-paper text-[11px] text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)] cursor-pointer transition-colors"
+            >
+              清空
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            onClick={onPlayDefaultCombo}
+            className="flex-1 h-7 px-2.5 border border-[var(--line)] bg-paper text-[var(--ink)] text-[11px] font-medium cursor-pointer hover:border-[var(--ink)] hover:bg-[var(--soft)] transition-colors"
+          >
+            一键连播演示
+          </button>
+        )}
+        {onImportMotion3Files && (
+          <>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              title="直接导入标准 Live2D Cubism .motion3.json 动作文件并播放"
+              className="h-7 px-2 border border-[var(--line)] bg-paper text-[11px] text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)] cursor-pointer transition-colors shrink-0"
+            >
+              导入 motion3
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,.motion3.json"
+              multiple
+              className="hidden"
+              onChange={async (e) => {
+                const files = e.target.files;
+                if (!files || files.length === 0) return;
+                const res = await onImportMotion3Files(files);
+                e.target.value = '';
+                if (res.error) {
+                  setImportHint(res.error);
+                } else if (res.imported > 0) {
+                  setImportHint(`已导入 ${res.imported} 个 .motion3.json`);
+                }
+                setTimeout(() => setImportHint(null), 3200);
+              }}
+            />
+          </>
+        )}
+      </div>
+
+      {importHint && (
+        <div className="mt-1.5 text-[10px] text-[var(--grey)] truncate">{importHint}</div>
+      )}
+
+      {/* Sequence Chips List */}
+      {draftQueue.length > 0 && (
+        <div className="flex flex-wrap gap-1 mt-1.5">
+          {draftQueue.map((clipId, idx) => {
+            const clip = motionById.get(clipId);
+            const label = clip ? clip.nameZh : clipId;
+            const stepNum = String(idx + 1).padStart(2, '0');
+            const isActiveStep =
+              playback.playing &&
+              playback.queueIds.length > 1 &&
+              playback.queueIndex === idx &&
+              playback.queueIds[idx] === clipId;
+
+            return (
+              <span
+                key={`${clipId}-${idx}`}
+                className={`inline-flex items-center gap-1 h-6 pl-1.5 pr-1 border text-[11px] leading-none transition-colors ${
+                  isActiveStep
+                    ? 'bg-[var(--ink)] text-white border-[var(--ink)]'
+                    : 'bg-[var(--soft)] text-[var(--ink)] border-[var(--line)]'
+                }`}
+              >
+                <span className={`num text-[10px] ${isActiveStep ? 'text-white/70' : 'text-[var(--muted)]'}`}>
+                  {stepNum}
+                </span>
+                <span className="truncate max-w-[120px]">{label}</span>
+                <button
+                  type="button"
+                  onClick={() => onRemoveFromQueue(idx)}
+                  title="从队列移除"
+                  aria-label={`移除第 ${idx + 1} 步 ${label}`}
+                  className={`w-4 h-4 inline-flex items-center justify-center cursor-pointer transition-colors ${
+                    isActiveStep
+                      ? 'text-white/75 hover:text-white'
+                      : 'text-[var(--grey)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  ×
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

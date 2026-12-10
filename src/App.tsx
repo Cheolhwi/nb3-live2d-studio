@@ -5,6 +5,8 @@ import {
   PARAM_DEFINITIONS,
   VOWEL_PRESETS,
   type Live2DPartMeta,
+  type MotionClip,
+  type MotionPlaybackState,
   type ParamGroupId,
   type ParamId,
   type ParamValues,
@@ -14,9 +16,12 @@ import {
   type StudioMode,
 } from './types/live2d';
 import { Live2DPhysicsEngine } from './engine/physics';
+import { BUILTIN_MOTIONS, DEFAULT_COMBO_IDS, Live2DMotionPlayer } from './engine/motionPlayer';
+import { parseMotion3Json } from './engine/motion3Parser';
 import { Live2DWebGLRenderer } from './engine/webglRenderer';
 import { PartsStripView } from './components/PartsStripView';
 import { AutoDecomposeView } from './components/AutoDecomposeView';
+import { MotionPanel } from './components/MotionPanel';
 import { SwissSlider } from './components/SwissSlider';
 import { samplePaletteFromImage } from './utils/palette';
 
@@ -49,6 +54,15 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<Live2DWebGLRenderer | null>(null);
   const physicsRef = useRef<Live2DPhysicsEngine>(new Live2DPhysicsEngine());
+  const motionPlayerRef = useRef<Live2DMotionPlayer>(new Live2DMotionPlayer());
+
+  const [motionState, setMotionState] = useState<MotionPlaybackState>(() =>
+    motionPlayerRef.current.getState()
+  );
+  const [customMotions, setCustomMotions] = useState<MotionClip[]>([]);
+  const [draftQueue, setDraftQueue] = useState<string[]>([]);
+
+  const allMotions = useMemo(() => [...BUILTIN_MOTIONS, ...customMotions], [customMotions]);
 
   const [models, setModels] = useState<ModelEntry[]>(SAMPLE_MODELS);
   const [activeRigUrl, setActiveRigUrl] = useState<string>('./model/rig.json');
@@ -288,6 +302,15 @@ export default function App() {
     let frameCount = 0;
     let fpsAccum = 0;
     const cursorSmooth = { x: 0, y: 0 };
+    let cursorHeadBodyScale = 1;
+    const initialMotion = motionPlayerRef.current.getState();
+    const lastSync = {
+      playing: initialMotion.playing,
+      activeClipId: initialMotion.activeClipId,
+      queueIndex: initialMotion.queueIndex,
+      loop: initialMotion.loop,
+      ts: 0,
+    };
 
     const tick = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
@@ -322,16 +345,19 @@ export default function App() {
 
       const working: ParamValues = { ...paramsRef.current };
       const t = now / 1000;
+      const motionActive = motionPlayerRef.current.isPlaying();
+      const targetCursorScale = motionActive ? 0.3 : 1;
+      cursorHeadBodyScale += (targetCursorScale - cursorHeadBodyScale) * (1 - Math.exp(-8 * dt));
 
       if (modeRef.current === 'cursor') {
         const cAlpha = 1 - Math.exp(-8.5 * dt);
         cursorSmooth.x += (pointerNormRef.current.x - cursorSmooth.x) * cAlpha;
         cursorSmooth.y += (pointerNormRef.current.y - cursorSmooth.y) * cAlpha;
-        working.ParamAngleX = cursorSmooth.x * 22;
-        working.ParamAngleY = -cursorSmooth.y * 16;
-        working.ParamAngleZ = -cursorSmooth.x * 7.5;
-        working.ParamBodyAngleX = cursorSmooth.x * 9;
-        working.ParamBodyAngleZ = -cursorSmooth.x * 4.5;
+        working.ParamAngleX = cursorSmooth.x * 22 * cursorHeadBodyScale;
+        working.ParamAngleY = -cursorSmooth.y * 16 * cursorHeadBodyScale;
+        working.ParamAngleZ = -cursorSmooth.x * 7.5 * cursorHeadBodyScale;
+        working.ParamBodyAngleX = cursorSmooth.x * 9 * cursorHeadBodyScale;
+        working.ParamBodyAngleZ = -cursorSmooth.x * 4.5 * cursorHeadBodyScale;
         working.ParamEyeBallX = cursorSmooth.x * 0.88;
         working.ParamEyeBallY = -cursorSmooth.y * 0.72;
       } else if (modeRef.current === 'demo') {
@@ -344,9 +370,33 @@ export default function App() {
         working.ParamEyeBallY = Math.sin(t * 0.82) * 0.35;
       }
 
+      const motionResult = motionPlayerRef.current.apply(dt, working);
+      const effectiveParams = motionResult.params;
+
       const allowAutoBlink = modeRef.current !== 'manual';
-      const solved = physicsRef.current.update(dt, working, physicsConfigRef.current, allowAutoBlink);
+      const solved = physicsRef.current.update(
+        dt,
+        effectiveParams,
+        physicsConfigRef.current,
+        allowAutoBlink && !motionResult.drivesEyes,
+        !motionResult.drivesBreath
+      );
       liveParamsRef.current = solved;
+
+      const nextMotionState = motionResult.state;
+      const discreteChanged =
+        nextMotionState.playing !== lastSync.playing ||
+        nextMotionState.activeClipId !== lastSync.activeClipId ||
+        nextMotionState.queueIndex !== lastSync.queueIndex ||
+        nextMotionState.loop !== lastSync.loop;
+      if (discreteChanged || (nextMotionState.playing && now - lastSync.ts >= 65)) {
+        lastSync.playing = nextMotionState.playing;
+        lastSync.activeClipId = nextMotionState.activeClipId;
+        lastSync.queueIndex = nextMotionState.queueIndex;
+        lastSync.loop = nextMotionState.loop;
+        lastSync.ts = now;
+        setMotionState(nextMotionState);
+      }
 
       rendererRef.current?.render(solved, renderOptionsRef.current);
       rafId = requestAnimationFrame(tick);
@@ -389,6 +439,68 @@ export default function App() {
     setParams((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const handlePlayMotion = useCallback((clipId: string) => {
+    motionPlayerRef.current.play(clipId, { loop: motionPlayerRef.current.getState().loop });
+    setMotionState(motionPlayerRef.current.getState());
+  }, []);
+
+  const handlePlayQueue = useCallback((ids: string[]) => {
+    motionPlayerRef.current.playQueue(ids, { loop: motionPlayerRef.current.getState().loop });
+    setMotionState(motionPlayerRef.current.getState());
+  }, []);
+
+  const handlePlayDefaultCombo = useCallback(() => {
+    setDraftQueue(DEFAULT_COMBO_IDS);
+    motionPlayerRef.current.playQueue(DEFAULT_COMBO_IDS, { loop: motionPlayerRef.current.getState().loop });
+    setMotionState(motionPlayerRef.current.getState());
+  }, []);
+
+  const handleToggleMotionLoop = useCallback(() => {
+    motionPlayerRef.current.setLoop(!motionPlayerRef.current.getState().loop);
+    setMotionState(motionPlayerRef.current.getState());
+  }, []);
+
+  const handleStopMotion = useCallback(() => {
+    motionPlayerRef.current.stop();
+    setMotionState(motionPlayerRef.current.getState());
+  }, []);
+
+  const handleAddToQueue = useCallback((clipId: string) => {
+    setDraftQueue((prev) => [...prev.slice(-11), clipId]);
+  }, []);
+
+  const handleRemoveFromQueue = useCallback((index: number) => {
+    setDraftQueue((prev) => prev.filter((_, i) => i !== index));
+  }, []);
+
+  const handleClearQueue = useCallback(() => {
+    setDraftQueue([]);
+  }, []);
+
+  const handleImportMotion3Files = useCallback(async (files: FileList) => {
+    const importedClips: MotionClip[] = [];
+    let lastErr: string | undefined;
+    for (const file of Array.from(files)) {
+      try {
+        const text = await file.text();
+        const json = JSON.parse(text);
+        const clip = parseMotion3Json(json, file.name);
+        motionPlayerRef.current.registerClip(clip);
+        importedClips.push(clip);
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if (importedClips.length > 0) {
+      setCustomMotions((prev) => [...prev, ...importedClips]);
+      motionPlayerRef.current.play(importedClips[0].id, {
+        loop: motionPlayerRef.current.getState().loop,
+      });
+      setMotionState(motionPlayerRef.current.getState());
+    }
+    return { imported: importedClips.length, error: importedClips.length === 0 ? lastErr : undefined };
+  }, []);
+
   const handleReset = useCallback(() => {
     const def = createDefaultParams();
     paramsRef.current = def;
@@ -397,6 +509,8 @@ export default function App() {
     setActiveExpr('default');
     setActiveVowel('REST');
     setSoloPartId(null);
+    motionPlayerRef.current.stop();
+    setMotionState(motionPlayerRef.current.getState());
     physicsRef.current.reset();
     setRenderOptions((o) => ({ ...o, zoom: 0.94, panX: 0, panY: 0, explode: 0 }));
     if (manifest) {
@@ -434,6 +548,14 @@ export default function App() {
   const activeExprObj = useMemo(
     () => EXPRESSION_PRESETS.find((e) => e.id === activeExpr) ?? EXPRESSION_PRESETS[0],
     [activeExpr]
+  );
+
+  const activeMotionObj = useMemo(
+    () =>
+      motionState.activeClipId
+        ? allMotions.find((m) => m.id === motionState.activeClipId) ?? null
+        : null,
+    [motionState.activeClipId, allMotions]
   );
 
   const bgClass = useMemo(() => {
@@ -656,6 +778,22 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Built-in & Imported Cubism Motions + Sequence Queue */}
+              <MotionPanel
+                motions={allMotions}
+                playback={motionState}
+                draftQueue={draftQueue}
+                onPlaySingle={handlePlayMotion}
+                onPlayQueue={handlePlayQueue}
+                onPlayDefaultCombo={handlePlayDefaultCombo}
+                onToggleLoop={handleToggleMotionLoop}
+                onStop={handleStopMotion}
+                onAddToQueue={handleAddToQueue}
+                onRemoveFromQueue={handleRemoveFromQueue}
+                onClearQueue={handleClearQueue}
+                onImportMotion3Files={handleImportMotion3Files}
+              />
+
               {/* AIUEO Mouth */}
               <div>
                 <div className="text-[11px] text-[var(--grey)] mb-2.5">AIUEO 口型测试</div>
@@ -789,12 +927,14 @@ export default function App() {
               </div>
               <div className="title-clip">
                 <p
-                  key={`expr-${activeExprObj.id}-${soloPartId}`}
+                  key={`expr-${activeExprObj.id}-${soloPartId}-${motionState.playing ? motionState.activeClipId : ''}`}
                   className="title-slide text-[11px] text-[var(--grey)] num"
                 >
                   {soloPartId
                     ? `独显部件: ${soloPartId}`
-                    : `${activeExprObj.nameZh} · ${manifest?.parts.length ?? 0} 个部件`}
+                    : motionState.playing && activeMotionObj
+                      ? `动作: ${activeMotionObj.nameZh} · ${manifest?.parts.length ?? 0} 个部件`
+                      : `${activeExprObj.nameZh} · ${manifest?.parts.length ?? 0} 个部件`}
                 </p>
               </div>
             </div>

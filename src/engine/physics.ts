@@ -65,6 +65,7 @@ export class Live2DPhysicsEngine {
   private prevAngleZ = 0;
   private prevBodyX = 0;
   private prevBodyZ = 0;
+  private prevBodyOffsetY = 0;
   private prevGazeX = 0;
   private prevGazeY = 0;
   private prevEyeOpen = 1;
@@ -72,6 +73,7 @@ export class Live2DPhysicsEngine {
   private elapsed = 0;
   private blinkTimer = 2.4;
   private blinkPhase = -1;
+  private autoBreathWeight = 1;
 
   public reset(): void {
     this.hairFrontChain.reset();
@@ -85,24 +87,31 @@ export class Live2DPhysicsEngine {
     this.eyeJellyXChain.reset();
     this.eyeJellyYChain.reset();
     this.lashWiggleChain.reset();
+    this.prevBodyOffsetY = 0;
     this.blinkPhase = -1;
     this.blinkTimer = 2.2;
+    this.autoBreathWeight = 1;
   }
 
   public update(
     dtRaw: number,
     input: ParamValues,
     config: PhysicsConfig,
-    allowAutoBlink: boolean
+    allowAutoBlink: boolean,
+    allowAutoBreath = true
   ): ParamValues {
     const dt = Math.min(Math.max(dtRaw, 0.001), 0.05);
     this.elapsed += dt;
     const out: ParamValues = { ...input };
 
-    // 1. Natural breathing cycle
-    if (config.breathEnabled) {
+    // 1. Natural breathing cycle (smoothly yields to choreographed motion breath)
+    const targetBreathWeight = config.breathEnabled && allowAutoBreath ? 1 : 0;
+    const breathAlpha = 1 - Math.exp(-10 * dt);
+    this.autoBreathWeight += (targetBreathWeight - this.autoBreathWeight) * breathAlpha;
+    if (config.breathEnabled && this.autoBreathWeight > 0.001) {
       const wave = 0.5 + 0.5 * Math.sin(this.elapsed * 1.8 * config.breathSpeed);
-      out.ParamBreath = Math.min(1, Math.max(0, wave * Math.min(1.4, config.breathAmp)));
+      const idleBreath = Math.min(1, Math.max(0, wave * Math.min(1.4, config.breathAmp)));
+      out.ParamBreath = out.ParamBreath + (idleBreath - out.ParamBreath) * this.autoBreathWeight;
     }
 
     // 2. Organic auto-blink with occasional cute double-blink
@@ -134,12 +143,14 @@ export class Live2DPhysicsEngine {
     }
 
     // 3. Coupled Multi-Stage Pendulums
+    const curBodyOffsetY = Number.isFinite(out.ParamBodyOffsetY) ? out.ParamBodyOffsetY : 0;
     if (config.enabled) {
       const vx = (out.ParamAngleX - this.prevAngleX) / dt;
       const vy = (out.ParamAngleY - this.prevAngleY) / dt;
       const vz = (out.ParamAngleZ - this.prevAngleZ) / dt;
       const vbx = (out.ParamBodyAngleX - this.prevBodyX) / dt;
       const vbz = (out.ParamBodyAngleZ - this.prevBodyZ) / dt;
+      const vBodyY = Math.max(-18, Math.min(18, (curBodyOffsetY - this.prevBodyOffsetY) / dt));
       const vgx = (out.ParamEyeBallX - this.prevGazeX) / dt;
       const vgy = (out.ParamEyeBallY - this.prevGazeY) / dt;
       const avgEyeOpen = (out.ParamEyeLOpen + out.ParamEyeROpen) * 0.5;
@@ -154,14 +165,18 @@ export class Live2DPhysicsEngine {
       const breeze2 = Math.sin(this.elapsed * 1.2 + 0.8) * 0.05;
 
       const headGravityTilt = (-out.ParamAngleZ / 30) * 0.72 + (-out.ParamBodyAngleZ / 15) * 0.35;
-      const hairImpulse = (-vx * 0.017 - vz * 0.025 - vbz * 0.032) * 16;
+      const hairVerticalFlutter = Math.max(-10, Math.min(10, vBodyY * 0.65));
+      const hairImpulse = (-vx * 0.017 - vz * 0.025 - vbz * 0.032) * 16 + hairVerticalFlutter;
+
+      const clampPhys = (v: number): number =>
+        Number.isFinite(v) ? Math.max(-1.2, Math.min(1.2, v)) : 0;
 
       const [hf] = this.hairFrontChain.step(dt, headGravityTilt * 0.68 + breeze1 * 0.75, hairImpulse * 0.85, kMult, dMult);
-      out.ParamHairFront = hf;
+      out.ParamHairFront = clampPhys(hf);
 
       const [hs1, hs2] = this.hairSideChain.step(dt, headGravityTilt + breeze1, hairImpulse * 1.15, kMult, dMult);
-      out.ParamHairSide1 = hs1;
-      out.ParamHairSide2 = hs2;
+      out.ParamHairSide1 = clampPhys(hs1);
+      out.ParamHairSide2 = clampPhys(hs2);
 
       const [hb1, hb2] = this.hairBackChain.step(
         dt,
@@ -170,15 +185,15 @@ export class Live2DPhysicsEngine {
         kMult,
         dMult
       );
-      out.ParamHairBack1 = hb1;
-      out.ParamHairBack2 = hb2;
+      out.ParamHairBack1 = clampPhys(hb1);
+      out.ParamHairBack2 = clampPhys(hb2);
 
-      // Fluffy wolf ears react cheerfully to smiles & head nods
+      // Fluffy wolf ears react cheerfully to smiles, head nods & vertical bounce
       const happyPerk = ((out.ParamEyeLSmile + out.ParamEyeRSmile) * 0.5) * 0.26;
-      const earImpulse = (-vy * 0.038 + Math.abs(vz) * 0.016) * 20 * config.earBounce;
+      const earImpulse = (-vy * 0.038 + Math.abs(vz) * 0.016) * 20 * config.earBounce - vBodyY * 1.9 * config.earBounce;
       const earTarget = ((out.ParamBreath - 0.5) * 0.14 + happyPerk) * config.earBounce;
       const [earOut] = this.kemonoEarChain.step(dt, earTarget, earImpulse, kMult, dMult);
-      out.ParamKemonoEarBounce = earOut;
+      out.ParamKemonoEarBounce = clampPhys(earOut);
 
       // Fluffy wolf tail: gentle happy sinusoidal wag + body inertia!
       const happyRate = 1.9 + ((out.ParamEyeLSmile + out.ParamEyeRSmile) * 0.5) * 2.1;
@@ -186,15 +201,16 @@ export class Live2DPhysicsEngine {
       const tailDrive = Math.sin(this.elapsed * happyRate) * happyAmp;
       const bodyGravityTilt = (-out.ParamBodyAngleZ / 12) * 0.85 + (-out.ParamBodyAngleX / 15) * 0.25;
       const bodyImpulse = (-vbx * 0.042 - vbz * 0.055 - vx * 0.008) * 18;
+      const tailImpulse = bodyImpulse - vBodyY * 1.5;
       const [tw1, tw2] = this.tailChain.step(
         dt,
         tailDrive + bodyGravityTilt * 0.5,
-        bodyImpulse * 0.95 * config.tailWagIntensity,
+        tailImpulse * 0.95 * config.tailWagIntensity,
         kMult * 0.92,
         dMult * 0.92
       );
-      out.ParamTailWag1 = tw1;
-      out.ParamTailWag2 = tw2;
+      out.ParamTailWag1 = clampPhys(tw1);
+      out.ParamTailWag2 = clampPhys(tw2);
 
       // Dangling green heart earring
       const [earringOut] = this.earringChain.step(
@@ -204,40 +220,41 @@ export class Live2DPhysicsEngine {
         kMult,
         dMult * 0.9
       );
-      out.ParamEarringSway = earringOut;
+      out.ParamEarringSway = clampPhys(earringOut);
 
-      // Hip pouch + puppy plush keychain
+      // Hip pouch + puppy plush keychain & retro camera react to vertical body bounce
+      const propBodyImpulse = bodyImpulse - vBodyY * 1.3;
       const [, bagTip] = this.bagChain.step(
         dt,
         (bodyGravityTilt * 1.15 + breeze2 * 1.1) * clothMult,
-        bodyImpulse * 1.28 * clothMult,
+        propBodyImpulse * 1.28 * clothMult,
         kMult * 0.88,
         dMult * 0.92
       );
-      out.ParamBagSway = bagTip;
+      out.ParamBagSway = clampPhys(bagTip);
 
       // Heavier retro camera + crossbody strap
       const [camOut] = this.cameraChain.step(
         dt,
         (bodyGravityTilt * 0.8 + breeze1 * 0.5) * clothMult,
-        bodyImpulse * 0.9 * clothMult,
+        propBodyImpulse * 0.9 * clothMult,
         kMult,
         dMult
       );
-      out.ParamCameraSway = camOut;
+      out.ParamCameraSway = clampPhys(camOut);
 
       // Eye Jelly 2D Liquid Wobble
       const jellyImpulseX = (-vgx * 0.95 - vx * 0.016 - vz * 0.018) * 18 * jellyMult;
-      const jellyImpulseY = (-vgy * 0.95 + vy * 0.018 + vEyeOpen * 0.55) * 18 * jellyMult;
+      const jellyImpulseY = (-vgy * 0.95 + vy * 0.018 + vEyeOpen * 0.55) * 18 * jellyMult - vBodyY * 2.4 * jellyMult;
       const [ejX] = this.eyeJellyXChain.step(dt, 0, jellyImpulseX, 1.0, 0.85);
       const [ejY] = this.eyeJellyYChain.step(dt, 0, jellyImpulseY, 1.0, 0.85);
-      out.ParamEyeJellyX = ejX;
-      out.ParamEyeJellyY = ejY;
+      out.ParamEyeJellyX = clampPhys(ejX);
+      out.ParamEyeJellyY = clampPhys(ejY);
 
       // Outer lash micro-wiggle
       const lashImpulse = (vEyeOpen * 0.72 - vz * 0.018) * 16 * jellyMult;
       const [lashOut] = this.lashWiggleChain.step(dt, 0, lashImpulse, 1.0, 1.0);
-      out.ParamLashWiggle = lashOut;
+      out.ParamLashWiggle = clampPhys(lashOut);
     }
 
     this.prevAngleX = out.ParamAngleX;
@@ -245,6 +262,7 @@ export class Live2DPhysicsEngine {
     this.prevAngleZ = out.ParamAngleZ;
     this.prevBodyX = out.ParamBodyAngleX;
     this.prevBodyZ = out.ParamBodyAngleZ;
+    this.prevBodyOffsetY = curBodyOffsetY;
     this.prevGazeX = out.ParamEyeBallX;
     this.prevGazeY = out.ParamEyeBallY;
     this.prevEyeOpen = (out.ParamEyeLOpen + out.ParamEyeROpen) * 0.5;
