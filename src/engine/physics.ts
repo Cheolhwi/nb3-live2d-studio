@@ -165,8 +165,10 @@ export class Live2DPhysicsEngine {
       const breeze2 = Math.sin(this.elapsed * 1.2 + 0.8) * 0.05;
 
       const headGravityTilt = (-out.ParamAngleZ / 30) * 0.72 + (-out.ParamBodyAngleZ / 15) * 0.35;
-      const hairVerticalFlutter = Math.max(-10, Math.min(10, vBodyY * 0.65));
+      const backHairGravityTilt = (-out.ParamAngleZ / 30) * 0.55 + (-out.ParamBodyAngleZ / 15) * 0.25;
+      const hairVerticalFlutter = Math.max(-6, Math.min(6, vBodyY * 0.45));
       const hairImpulse = (-vx * 0.017 - vz * 0.025 - vbz * 0.032) * 16 + hairVerticalFlutter;
+      const backHairImpulse = (-vx * 0.015 - vz * 0.020 - vbz * 0.024) * 15 + hairVerticalFlutter * 0.75;
 
       const clampPhys = (v: number): number =>
         Number.isFinite(v) ? Math.max(-1.2, Math.min(1.2, v)) : 0;
@@ -180,8 +182,8 @@ export class Live2DPhysicsEngine {
 
       const [hb1, hb2] = this.hairBackChain.step(
         dt,
-        headGravityTilt * 0.92 - (out.ParamAngleX / 30) * 0.25 + breeze2,
-        hairImpulse * 0.95,
+        backHairGravityTilt - (out.ParamAngleX / 30) * 0.22 + breeze2,
+        backHairImpulse * 0.9,
         kMult,
         dMult
       );

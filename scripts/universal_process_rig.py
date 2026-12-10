@@ -79,6 +79,411 @@ def keep_large_components(mask: np.ndarray, min_area: int = 20) -> np.ndarray:
     return out
 
 
+def keep_main_connected_component(mask: np.ndarray, bridge_radius: int = 2, min_area: int = 200) -> np.ndarray:
+    """Keep only the largest 8-connected foreground component (after optional small gap bridging), discarding tiny specks."""
+    ys, xs = np.where(mask)
+    if len(xs) == 0:
+        return np.zeros_like(mask, dtype=bool)
+    y0, y1 = max(0, int(ys.min()) - bridge_radius), min(mask.shape[0], int(ys.max()) + bridge_radius + 1)
+    x0, x1 = max(0, int(xs.min()) - bridge_radius), min(mask.shape[1], int(xs.max()) + bridge_radius + 1)
+    sub = mask[y0:y1, x0:x1]
+    bridged = dilate_bool(sub, bridge_radius) if bridge_radius > 0 else sub
+    sh, sw = bridged.shape
+    visited = np.zeros_like(bridged, dtype=bool)
+    best_comp = []
+
+    for sy in range(sh):
+        for sx in range(sw):
+            if bridged[sy, sx] and not visited[sy, sx]:
+                q = deque([(sy, sx)])
+                visited[sy, sx] = True
+                comp = []
+                while q:
+                    cy, cx = q.popleft()
+                    comp.append((cy, cx))
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            if dy == 0 and dx == 0:
+                                continue
+                            ny, nx = cy + dy, cx + dx
+                            if 0 <= ny < sh and 0 <= nx < sw and bridged[ny, nx] and not visited[ny, nx]:
+                                visited[ny, nx] = True
+                                q.append((ny, nx))
+                if len(comp) > len(best_comp):
+                    best_comp = comp
+
+    out = np.zeros_like(mask, dtype=bool)
+    if len(best_comp) < min_area:
+        return out
+    keep_sub = np.zeros_like(bridged, dtype=bool)
+    for cy, cx in best_comp:
+        keep_sub[cy, cx] = True
+    out[y0:y1, x0:x1] = sub & keep_sub
+    return out
+
+
+def translate_rgba(rgba: np.ndarray, dx: int, dy: int) -> np.ndarray:
+    """Integer-pixel translation of a full-canvas RGBA image with zero resampling blur."""
+    if dx == 0 and dy == 0:
+        return rgba
+    H, W = rgba.shape[:2]
+    out = np.zeros_like(rgba)
+    src_x0 = max(0, -dx)
+    src_y0 = max(0, -dy)
+    src_x1 = min(W, W - dx)
+    src_y1 = min(H, H - dy)
+    dst_x0 = max(0, dx)
+    dst_y0 = max(0, dy)
+    if src_x1 > src_x0 and src_y1 > src_y0:
+        out[dst_y0:dst_y0 + (src_y1 - src_y0), dst_x0:dst_x0 + (src_x1 - src_x0)] = rgba[src_y0:src_y1, src_x0:src_x1]
+    return out
+
+
+def trim_torso_leakage(
+    arm_rgba: np.ndarray,
+    torso_mask: np.ndarray | None,
+    is_left: bool,
+    target_pivot_px: tuple[float, float],
+) -> np.ndarray:
+    """
+    Remove accidentally retained jacket front panels / chest lapels / torso walls
+    that sit INSIDE the torso silhouette below the armpit or deep toward the chest midline,
+    while preserving a generous rounded shoulder cap tuck behind the torso seam.
+    """
+    if torso_mask is None or not np.any(torso_mask):
+        return arm_rgba
+    H, W = arm_rgba.shape[:2]
+    tx, ty = target_pivot_px
+    yy, xx = np.mgrid[0:H, 0:W]
+    torso_pad = dilate_bool(torso_mask, 4)
+
+    if not is_left:
+        # Viewer's left (arm_R_raised): torso is to the RIGHT
+        below_armpit_panel = torso_pad & (yy > ty + 105.0) & (xx > tx - 45.0)
+        deep_chest_panel = torso_pad & (xx > tx + 34.0)
+    else:
+        # Viewer's right (arm_L_raised): torso is to the LEFT
+        below_armpit_panel = torso_pad & (yy > ty + 105.0) & (xx < tx + 45.0)
+        deep_chest_panel = torso_pad & (xx < tx - 34.0)
+
+    remove = below_armpit_panel | deep_chest_panel
+    if not np.any(remove):
+        return arm_rgba
+    out = arm_rgba.copy()
+    out[remove] = 0
+    return out
+
+
+def align_raised_arm_to_shoulder(
+    arm_rgba: np.ndarray,
+    is_left: bool,
+    target_pivot_px: tuple[float, float],
+    ref_inner_x: float | None = None,
+    torso_mask: np.ndarray | None = None,
+    max_shift: int = 24,
+):
+    """
+    Trim torso-panel leakage, keep the main connected arm component, and verify/align
+    the inner-bottom shoulder cap to the exact original torso shoulder socket (clamped to +/-max_shift px).
+    """
+    H, W = arm_rgba.shape[:2]
+    tx, ty = target_pivot_px
+
+    trimmed = trim_torso_leakage(arm_rgba, torso_mask, is_left=is_left, target_pivot_px=target_pivot_px)
+    fg_mask = trimmed[:, :, 3] > 20
+    main_mask = keep_main_connected_component(fg_mask, bridge_radius=3, min_area=300)
+    if not np.any(main_mask):
+        return np.zeros_like(arm_rgba), (0, 0), False
+
+    # Keep soft anti-aliased fringe within 2px of main connected component
+    clean_mask = dilate_bool(main_mask, 2) & (trimmed[:, :, 3] > 6)
+    cleaned = mask_region(trimmed, clean_mask)
+
+    ys, xs = np.where(cleaned[:, :, 3] > 60)
+    if len(xs) < 100:
+        return cleaned, (0, 0), False
+
+    # Check if the unshifted raised arm ALREADY solidly overlaps the target shoulder socket
+    px_i = int(np.clip(round(tx), 0, W - 1))
+    py_i = int(np.clip(round(ty), 0, H - 1))
+    win = cleaned[max(0, py_i - 8):min(H, py_i + 9), max(0, px_i - 8):min(W, px_i + 9), 3]
+    pivot_cov = float((win > 120).mean()) if win.size > 0 else 0.0
+
+    if pivot_cov >= 0.60:
+        # Unshifted raised shoulder cap already solidly covers the exact torso shoulder socket!
+        dx, dy = 0, 0
+    else:
+        # Measure inner shoulder cap strictly around the shoulder band (ignoring raised hands & hanging straps)
+        band_sel = (ys >= ty - 85.0) & (ys <= ty + 95.0)
+        if int(band_sel.sum()) < 80:
+            y_min, y_max = int(ys.min()), int(ys.max())
+            band_sel = ys >= (y_min + (y_max - y_min) * 0.45)
+        if int(band_sel.sum()) < 30:
+            band_sel = np.ones_like(ys, dtype=bool)
+
+        xs_band = xs[band_sel]
+        ys_band = ys[band_sel]
+
+        if not is_left:
+            # Viewer's left (arm_R_raised): inner shoulder cap is on the RIGHT side (max x)
+            inner_edge_x = float(np.percentile(xs_band, 98))
+            strip_sel = xs_band >= (inner_edge_x - 38.0)
+            desired_inner_x = min(ref_inner_x, tx + 32.0) if ref_inner_x is not None else (tx + 22.0)
+        else:
+            # Viewer's right (arm_L_raised): inner shoulder cap is on the LEFT side (min x)
+            inner_edge_x = float(np.percentile(xs_band, 2))
+            strip_sel = xs_band <= (inner_edge_x + 38.0)
+            desired_inner_x = max(ref_inner_x, tx - 32.0) if ref_inner_x is not None else (tx - 22.0)
+
+        if int(strip_sel.sum()) < 15:
+            strip_sel = np.ones_like(xs_band, dtype=bool)
+
+        # Target upper-center of the shoulder cap (p35 vertically in the inner shoulder strip)
+        cap_y = float(np.percentile(ys_band[strip_sel], 35))
+        raw_dx = desired_inner_x - inner_edge_x
+        raw_dy = ty - cap_y
+
+        dx = int(round(np.clip(raw_dx, -max_shift, max_shift)))
+        dy = int(round(np.clip(raw_dy, -max_shift, max_shift)))
+
+    aligned = translate_rgba(cleaned, dx, dy)
+    if dx != 0 or dy != 0:
+        # Re-trim torso leakage after translation in case shift moved pixels deep into torso
+        aligned = trim_torso_leakage(aligned, torso_mask, is_left=is_left, target_pivot_px=target_pivot_px)
+    win_after = aligned[max(0, py_i - 8):min(H, py_i + 9), max(0, px_i - 8):min(W, px_i + 9), 3]
+    covered_after = float((win_after > 120).mean()) > 0.30 if win_after.size > 0 else False
+    return aligned, (dx, dy), covered_after
+
+
+def measure_ref_arm_inner_x(arm_rgba_canvas: np.ndarray, is_left: bool) -> float | None:
+    """Measure the inner shoulder tuck x-coordinate in the upper 25% of a lowered arm."""
+    ys, xs = np.where(arm_rgba_canvas[:, :, 3] > 60)
+    if len(xs) < 60:
+        return None
+    top_cut = ys.min() + (ys.max() - ys.min()) * 0.25
+    m_top = ys <= top_cut
+    if int(m_top.sum()) < 20:
+        return None
+    return float(np.percentile(xs[m_top], 8 if is_left else 92))
+
+
+def render_raised_arms_verify(
+    model_dir: Path,
+    manifest: dict,
+    verify_out: Path,
+):
+    """Render a 3-panel verification sheet: Neutral | Raised Reassembly | Isolated Raised Arms."""
+    W, H = int(manifest["canvasWidth"]), int(manifest["canvasHeight"])
+    parts_dir = model_dir / "parts"
+    parts = sorted(manifest["parts"], key=lambda p: p["zIndex"])
+
+    skip_common = {
+        "eye_R_closed", "eye_L_closed", "eye_R_starry", "eye_L_starry",
+        "mouth_cavity", "mouth_tongue", "mouth_teeth", "mouth_lip_open", "mouth_pout",
+    }
+
+    def compose(skip_ids: set[str], only_ids: set[str] | None = None):
+        canvas = Image.new("RGBA", (W, H), (22, 26, 38, 255))
+        for p in parts:
+            pid = p["id"]
+            if only_ids is not None and pid not in only_ids:
+                continue
+            if pid in skip_ids:
+                continue
+            part_path = parts_dir / f"{pid}.png"
+            if not part_path.exists():
+                continue
+            im = Image.open(part_path).convert("RGBA")
+            canvas.alpha_composite(im, (int(p["bounds"]["x"]), int(p["bounds"]["y"])))
+        return canvas
+
+    neutral_panel = compose(skip_common | {"arm_R_raised", "arm_L_raised"})
+    raised_panel = compose(skip_common | {"arm_R", "arm_L"})
+    isolated_panel = compose(set(), only_ids={"arm_R_raised", "arm_L_raised"})
+
+    comp = Image.new("RGB", (W * 3, H), (16, 20, 30))
+    comp.paste(neutral_panel.convert("RGB"), (0, 0))
+    comp.paste(raised_panel.convert("RGB"), (W, 0))
+    comp.paste(isolated_panel.convert("RGB"), (W * 2, 0))
+
+    draw = ImageDraw.Draw(comp)
+    # Draw shoulder pivot crosshairs on panel 2 & panel 3 and bounding boxes on panel 3
+    for pid, color in [("arm_R_raised", (80, 255, 210)), ("arm_L_raised", (255, 190, 90))]:
+        p = next((x for x in parts if x["id"] == pid), None)
+        if not p:
+            continue
+        px = int(round(p["pivot"][0] * W))
+        py = int(round(p["pivot"][1] * H))
+        b = p["bounds"]
+        for offset_x in (W, W * 2):
+            draw.line([offset_x + px - 14, py, offset_x + px + 14, py], fill=color, width=2)
+            draw.line([offset_x + px, py - 14, offset_x + px, py + 14], fill=color, width=2)
+            draw.ellipse([offset_x + px - 5, py - 5, offset_x + px + 5, py + 5], outline=color, width=2)
+        draw.rectangle(
+            [W * 2 + b["x"], b["y"], W * 2 + b["x"] + b["w"], b["y"] + b["h"]],
+            outline=color,
+            width=2,
+        )
+
+    labels = [
+        (0, "Original Neutral (Lowered Arms)"),
+        (W, "Raised-Arm Pose-Swap Composite"),
+        (W * 2, "Isolated Raised Arms + Pivots"),
+    ]
+    for ox, text in labels:
+        draw.rectangle([ox + 12, 12, ox + 360, 42], fill=(10, 14, 24))
+        draw.text((ox + 20, 20), text, fill=(140, 245, 220))
+
+    verify_out.parent.mkdir(parents=True, exist_ok=True)
+    comp.save(verify_out)
+    print(f"[RaisedArms] Saved verification composite -> {verify_out}")
+
+
+def add_raised_arms_to_model(
+    raw_arms_path: Path,
+    model_dir: Path,
+    verify_out: Path | None = None,
+):
+    """Extract arm_R_raised.png & arm_L_raised.png from raw_arms_raised.png and splice into existing rig.json."""
+    rig_path = model_dir / "rig.json"
+    if not rig_path.exists():
+        raise FileNotFoundError(f"Missing {rig_path}")
+    manifest = json.loads(rig_path.read_text(encoding="utf-8"))
+    W = int(manifest["canvasWidth"])
+    H = int(manifest["canvasHeight"])
+    parts_dir = model_dir / "parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+
+    parts = manifest["parts"]
+    arm_R_entry = next((p for p in parts if p["id"] == "arm_R"), None)
+    arm_L_entry = next((p for p in parts if p["id"] == "arm_L"), None)
+    if arm_R_entry is None and arm_L_entry is None:
+        raise RuntimeError("rig.json does not contain arm_R or arm_L entries.")
+
+    ref_src = (arm_R_entry or arm_L_entry)["src"]
+    src_prefix = ref_src.rsplit("/", 1)[0] if "/" in ref_src else "./parts"
+
+    # Compute anatomical midline between shoulder sockets (fallback to headPivot / W//2)
+    if arm_R_entry and arm_L_entry:
+        mid_x = int(round(((arm_R_entry["pivot"][0] + arm_L_entry["pivot"][0]) * 0.5) * W))
+    elif "headPivot" in manifest:
+        mid_x = int(round(manifest["headPivot"][0] * W))
+    else:
+        mid_x = W // 2
+
+    # Matte at native 2K resolution with identical anti-halo #FF00FF unmixing, then 2x premultiplied Lanczos downsample
+    rgba_hi = matte_magenta(raw_arms_path, target_size=None, m_low=26.0, m_high=155.0, edge_radius=5)
+    rgba = downsample_to(rgba_hi, W, H)
+
+    raw_R, raw_L = split_lr(rgba, mid_x)
+
+    def load_ref_arm_canvas(entry):
+        if not entry:
+            return None
+        p_file = parts_dir / f"{entry['id']}.png"
+        if not p_file.exists():
+            return None
+        canvas = np.zeros((H, W, 4), dtype=np.uint8)
+        im = np.array(Image.open(p_file).convert("RGBA"))
+        bx, by = int(entry["bounds"]["x"]), int(entry["bounds"]["y"])
+        ih, iw = im.shape[:2]
+        y1, x1 = min(H, by + ih), min(W, bx + iw)
+        if y1 > by and x1 > bx:
+            canvas[by:y1, bx:x1] = im[:y1 - by, :x1 - bx]
+        return canvas
+
+    ref_R_canvas = load_ref_arm_canvas(arm_R_entry)
+    ref_L_canvas = load_ref_arm_canvas(arm_L_entry)
+    ref_R_inner_x = measure_ref_arm_inner_x(ref_R_canvas, is_left=False) if ref_R_canvas is not None else None
+    ref_L_inner_x = measure_ref_arm_inner_x(ref_L_canvas, is_left=True) if ref_L_canvas is not None else None
+
+    # Build combined torso mask (body_inner | jacket_torso) so accidental hanging jacket panels are trimmed cleanly
+    torso_mask = np.zeros((H, W), dtype=bool)
+    for t_pid in ("body_inner", "jacket_torso"):
+        t_entry = next((p for p in parts if p["id"] == t_pid), None)
+        t_canvas = load_ref_arm_canvas(t_entry)
+        if t_canvas is not None:
+            torso_mask |= (t_canvas[:, :, 3] > 120)
+    if not np.any(torso_mask):
+        torso_mask = None
+
+    new_entries = {}
+    for pid, side_rgba, ref_entry, is_left, ref_inner_x, name, name_zh in [
+        ("arm_R_raised", raw_R, arm_R_entry, False, ref_R_inner_x, "Right Raised Waving Arm", "右举手挥舞臂"),
+        ("arm_L_raised", raw_L, arm_L_entry, True, ref_L_inner_x, "Left Raised Waving Arm", "左举手挥舞臂"),
+    ]:
+        if ref_entry is None:
+            continue
+        pivot = list(ref_entry["pivot"])
+        target_px = (pivot[0] * W, pivot[1] * H)
+        aligned, (dx, dy), covered = align_raised_arm_to_shoulder(
+            side_rgba,
+            is_left=is_left,
+            target_pivot_px=target_px,
+            ref_inner_x=ref_inner_x,
+            torso_mask=torso_mask,
+            max_shift=24,
+        )
+        if not has_content(aligned, 200):
+            print(f"[RaisedArms] WARNING: {pid} has too few foreground pixels; skipping.")
+            continue
+        info = crop_and_save(aligned, parts_dir, pid, W, H, pad=10)
+        if info is None:
+            continue
+        print(
+            f"[RaisedArms] {pid}: bounds={info['bounds']}, pivot=({target_px[0]:.1f},{target_px[1]:.1f}), "
+            f"shift=({dx:+d},{dy:+d}), pivot_covered={covered}"
+        )
+        new_entries[pid] = {
+            "id": pid,
+            "name": name,
+            "nameZh": name_zh,
+            "group": "body",
+            "zIndex": 0,
+            "pivot": pivot,
+            "meshCols": 12,
+            "meshRows": 16,
+            "src": f"{src_prefix}/{pid}.png",
+            "bounds": info["bounds"],
+            "visible": True,
+            "opacity": 1,
+        }
+
+    if not new_entries:
+        raise RuntimeError("Failed to extract either arm_R_raised or arm_L_raised from raw image.")
+
+    # Splice arm_R_raised / arm_L_raised right next to arm_R / arm_L (replacing any prior versions idempotently)
+    cleaned_parts = [p for p in parts if p["id"] not in ("arm_R_raised", "arm_L_raised")]
+    updated_parts = []
+    inserted_R = False
+    inserted_L = False
+    for p in cleaned_parts:
+        updated_parts.append(p)
+        if p["id"] == "arm_R" and "arm_R_raised" in new_entries:
+            updated_parts.append(new_entries["arm_R_raised"])
+            inserted_R = True
+        elif p["id"] == "arm_L" and "arm_L_raised" in new_entries:
+            updated_parts.append(new_entries["arm_L_raised"])
+            inserted_L = True
+    if "arm_R_raised" in new_entries and not inserted_R:
+        updated_parts.insert(0, new_entries["arm_R_raised"])
+    if "arm_L_raised" in new_entries and not inserted_L:
+        updated_parts.insert(0, new_entries["arm_L_raised"])
+
+    for idx, p in enumerate(updated_parts):
+        p["zIndex"] = idx
+
+    manifest["parts"] = updated_parts
+    with open(rig_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+    if verify_out is not None:
+        render_raised_arms_verify(model_dir, manifest, verify_out)
+
+    print(f"[RaisedArms] Updated {rig_path} ({len(updated_parts)} total parts)")
+    return manifest
+
+
 def matte_magenta(path: Path, target_size=None, m_low: float = 26.0, m_high: float = 155.0, edge_radius: int = 5) -> np.ndarray:
     """Chroma-key #FF00FF matting with mathematical background color unmixing & edge despill."""
     im = Image.open(path).convert("RGB")
@@ -728,11 +1133,33 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
     with open(out_dir / "rig.json", "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
+    # Optional Pose-Swap Raised Waving Arms (auto-extracted & shoulder-socket aligned if raw/arms_raised.png exists)
+    arms_raised_path = raw_dir / "arms_raised.png"
+    if arms_raised_path.exists():
+        try:
+            test_raised = matte_magenta(arms_raised_path, target_size=None, m_low=26.0, m_high=155.0, edge_radius=5)
+            if int((test_raised[:, :, 3] > 24).sum()) >= 500:
+                manifest = add_raised_arms_to_model(
+                    raw_arms_path=arms_raised_path,
+                    model_dir=out_dir,
+                    verify_out=(verify_dir / "verify_raised.png") if verify_dir is not None else None,
+                )
+                parts = manifest["parts"]
+                manifest["version"] = f"2.0.0-universal-{len(parts)}parts"
+                with open(out_dir / "rig.json", "w", encoding="utf-8") as f:
+                    json.dump(manifest, f, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            print(f"[Rig] Optional arms_raised extraction skipped: {exc}")
+
     if verify_dir is not None:
         verify_dir.mkdir(parents=True, exist_ok=True)
         # Render neutral reassembly vs matted master side-by-side
         p_by_id = {p["id"]: p for p in parts}
-        skip_in_neutral = {"eye_R_closed", "eye_L_closed", "eye_R_starry", "eye_L_starry", "mouth_cavity", "mouth_tongue", "mouth_teeth", "mouth_lip_open", "mouth_pout"}
+        skip_in_neutral = {
+            "eye_R_closed", "eye_L_closed", "eye_R_starry", "eye_L_starry",
+            "mouth_cavity", "mouth_tongue", "mouth_teeth", "mouth_lip_open", "mouth_pout",
+            "arm_R_raised", "arm_L_raised",
+        }
         reasm = Image.new("RGBA", (W, H), (22, 26, 38, 255))
         for p in parts:
             if p["id"] in skip_in_neutral:
@@ -757,12 +1184,29 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
 
 def main():
     parser = argparse.ArgumentParser(description="Universal Live2D chroma-key matting & auto-landmark splitter")
-    parser.add_argument("--raw-dir", required=True, help="Directory with NB3 #FF00FF raw PNG layers")
-    parser.add_argument("--out-dir", required=True, help="Output model directory (will create parts/ and rig.json)")
+    parser.add_argument("--add-raised-arms", action="store_true", help="Standalone mode: extract & splice raised arms into existing model rig.json")
+    parser.add_argument("--raw-arms", default=None, help="Path to raw_arms_raised.png (used with --add-raised-arms)")
+    parser.add_argument("--model-dir", default=None, help="Existing model directory containing rig.json & parts/ (used with --add-raised-arms)")
+    parser.add_argument("--verify-out", default=None, help="Optional output PNG path for verify_raised.png (used with --add-raised-arms)")
+    parser.add_argument("--raw-dir", default=None, help="Directory with NB3 #FF00FF raw PNG layers")
+    parser.add_argument("--out-dir", default=None, help="Output model directory (will create parts/ and rig.json)")
     parser.add_argument("--verify-dir", default=None, help="Optional directory to emit verify_universal.png")
     parser.add_argument("--name", default="Custom NB3 Live2D", help="Display name in rig.json")
     parser.add_argument("--src-prefix", default="./model/parts", help="Relative URL prefix for parts in rig.json")
     args = parser.parse_args()
+
+    if args.add_raised_arms:
+        if not args.raw_arms or not args.model_dir:
+            parser.error("--add-raised-arms requires --raw-arms and --model-dir")
+        add_raised_arms_to_model(
+            raw_arms_path=Path(args.raw_arms),
+            model_dir=Path(args.model_dir),
+            verify_out=Path(args.verify_out) if args.verify_out else None,
+        )
+        return
+
+    if not args.raw_dir or not args.out_dir:
+        parser.error("Full rig processing requires --raw-dir and --out-dir")
 
     process_rig(
         raw_dir=Path(args.raw_dir),

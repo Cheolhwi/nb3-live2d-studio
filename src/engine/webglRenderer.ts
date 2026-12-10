@@ -158,6 +158,8 @@ const EXPLODE_VECTORS: Record<string, [number, number]> = {
   back_hair: [0, -155],
   arm_R: [-175, 10],
   arm_L: [175, 10],
+  arm_R_raised: [-185, -75],
+  arm_L_raised: [185, -75],
   body_inner: [0, 35],
   neck_shadow: [0, 35],
   jacket_torso: [0, -25],
@@ -520,6 +522,39 @@ export class Live2DWebGLRenderer {
       opacity *= Math.max(0.35, Math.min(1.0, 0.72 - ay * 0.35));
     }
 
+    // Swappable Raised-Arm Pose System (Live2D PartArmA <-> PartArmB CubismPose::DoFade style)
+    const raisedRPart = this.partMap.get('arm_R_raised');
+    const raisedLPart = this.partMap.get('arm_L_raised');
+    const hasRaisedR = Boolean(raisedRPart && raisedRPart.meta.visible);
+    const hasRaisedL = Boolean(raisedLPart && raisedLPart.meta.visible);
+
+    const calcArmPoseFade = (armVal: number): { loweredVis: number; raisedVis: number } => {
+      // Crisp 2–3 frame handoff window [0.41, 0.49] eliminates visible double-arm ghosting during lift/lower
+      const aIn = smoothstep(0.41, 0.49, armVal);
+      if (aIn <= 0.001) return { loweredVis: 1, raisedVis: 0 };
+      if (aIn >= 0.999) return { loweredVis: 0, raisedVis: 1 };
+      return { loweredVis: 1 - aIn, raisedVis: aIn };
+    };
+
+    if (id === 'arm_R' || id === 'arm_R_raised') {
+      if (hasRaisedR) {
+        const armRVal = Math.max(-1, Math.min(1, p.ParamArmR || 0));
+        const { loweredVis, raisedVis } = calcArmPoseFade(armRVal);
+        opacity *= id === 'arm_R_raised' ? raisedVis : loweredVis;
+      } else if (id === 'arm_R_raised') {
+        opacity = 0;
+      }
+    }
+    if (id === 'arm_L' || id === 'arm_L_raised') {
+      if (hasRaisedL) {
+        const armLVal = Math.max(-1, Math.min(1, p.ParamArmL || 0));
+        const { loweredVis, raisedVis } = calcArmPoseFade(armLVal);
+        opacity *= id === 'arm_L_raised' ? raisedVis : loweredVis;
+      } else if (id === 'arm_L_raised') {
+        opacity = 0;
+      }
+    }
+
     const applyHeadTransform = (
       x: number,
       y: number,
@@ -559,6 +594,9 @@ export class Live2DWebGLRenderer {
       return [rootX + finalDx, rootY + finalDy];
     };
 
+    const backHairLenRatio =
+      id === 'back_hair' ? Math.min(1.0, Math.max(0.0, (b.h - 180) / 420)) : 0;
+
     // Precompute 4x4 Cubic Bezier Grids
     if (id === 'face_base') {
       this.warpDx.fill(0);
@@ -581,16 +619,17 @@ export class Live2DWebGLRenderer {
     } else if (id === 'back_hair') {
       this.warpDx.fill(0);
       this.warpDy.fill(0);
-      const s1 = p.ParamHairBack1 * 18;
-      const s2 = p.ParamHairBack2 * 34;
+      const s1 = Math.max(-1, Math.min(1, p.ParamHairBack1)) * 16;
+      const s2 = Math.max(-1, Math.min(1, p.ParamHairBack2)) * 28;
       const breathSpread = breath * 5.0;
       for (let c = 0; c < 4; c++) {
         const side = (c - 1.5) / 1.5;
-        this.warpDx[4 + c] = s1 * 0.5;
-        this.warpDx[8 + c] = s1 * 0.95 + side * breathSpread * 0.5;
-        this.warpDx[12 + c] = s2 + side * breathSpread;
-        this.warpDy[8 + c] = -Math.abs(s1) * 0.14;
-        this.warpDy[12 + c] = -Math.abs(s2) * 0.19;
+        // Row 0 (v=0) stays strictly 0 (crown locked); Row 1 stays gentle behind ears/neck
+        this.warpDx[4 + c] = s1 * 0.22;
+        this.warpDx[8 + c] = s1 * 0.78 + side * breathSpread * 0.45;
+        this.warpDx[12 + c] = s2 * (1.0 + backHairLenRatio * 0.35) + side * breathSpread;
+        this.warpDy[8 + c] = -Math.abs(s1) * 0.10;
+        this.warpDy[12 + c] = -Math.abs(s2) * 0.14;
       }
     } else if (id === 'tail') {
       // 4x4 Cubic Bezier Fluffy Wolf Tail S-wave!
@@ -654,34 +693,36 @@ export class Live2DWebGLRenderer {
         [x, y] = evalBodyPoint(x, y, 1.1, true);
       } else if (id === 'arm_R' || id === 'arm_L') {
         const isLeft = id === 'arm_L';
+        const hasRaised = isLeft ? hasRaisedL : hasRaisedR;
         const shoulderX = part.meta.pivot[0] * W;
         const shoulderY = part.meta.pivot[1] * H;
         const armParam = Math.max(-1, Math.min(1, (isLeft ? p.ParamArmL : p.ParamArmR) || 0));
         const bendParam = Math.max(-1, Math.min(1, (isLeft ? p.ParamArmLBend : p.ParamArmRBend) || 0));
         const breathSwing = (breath - 0.5) * 0.048 * (isLeft ? -1 : 1);
         const physicsSwing = p.ParamCameraSway * 0.055 + bzRad * 0.25;
-        // Calibrated dual-joint arm kinematics:
-        // Moderate shoulder lift (+0.62 rad -> ~60° from vertical) keeps the elbow comfortably inside the frame,
-        // while strong upward elbow hinge (+1.82 rad -> ~104°) raises the forearm & waving hand up beside her cheek!
-        const shoulderLiftRad = armParam >= 0 ? armParam * 0.62 : armParam * 0.30;
+        // When native raised arm pose is present, lowered arm only needs a clean pre-lift sweep into handoff (~0.50);
+        // otherwise keep fallback shoulder lift & elbow bend moderate with a wide crease to avoid pinching/clipping.
+        const maxShoulderLift = hasRaised ? 0.58 : 0.56;
+        const shoulderLiftRad = armParam >= 0 ? armParam * maxShoulderLift : armParam * 0.30;
         const manualSwing = shoulderLiftRad * (isLeft ? -1 : 1);
         const capW = 0.72 + 0.28 * smoothstep(0.0, 0.18, v);
 
-        // Smooth elbow crease (0.32..0.54) -> rigid forearm & hand (1.0 for v>=0.54)
-        const wBend = smoothstep(0.32, 0.54, v);
+        // Smooth wide elbow crease (0.30..0.58) -> rigid forearm & hand (1.0 for v>=0.58)
+        const wBend = smoothstep(0.30, 0.58, v);
         if (wBend > 0) {
           const elbowY = b.y + b.h * 0.46;
           const elbowX = Math.max(
             b.x + b.w * 0.18,
             Math.min(b.x + b.w * 0.82, shoulderX + (isLeft ? 1 : -1) * b.w * 0.30)
           );
-          const bendRad = bendParam >= 0 ? bendParam * 1.82 : bendParam * 0.42;
+          const maxBendPos = hasRaised ? 1.15 : 1.45;
+          const bendRad = bendParam >= 0 ? bendParam * maxBendPos : bendParam * 0.42;
           const bendAngle = bendRad * (isLeft ? -1 : 1) * wBend;
           [x, y] = rotate2D(x, y, elbowX, elbowY, bendAngle);
           // Natural 3D foreshortening pull toward cheek/shoulder when forearm folds upward
           if (bendParam > 0) {
-            x += (isLeft ? -1 : 1) * bendParam * 18 * wBend;
-            y -= bendParam * 8 * wBend;
+            x += (isLeft ? -1 : 1) * bendParam * (hasRaised ? 12 : 14) * wBend;
+            y -= bendParam * 6 * wBend;
           }
         }
 
@@ -690,6 +731,42 @@ export class Live2DWebGLRenderer {
         x += p.ParamBagSway * 8.0 * cuffWeight * raisedDamp;
 
         [x, y] = rotate2D(x, y, shoulderX, shoulderY, (breathSwing + physicsSwing + manualSwing) * capW);
+        const [liveShX, liveShY] = evalBodyPoint(shoulderX, shoulderY, 1.0, true);
+        const shRoll = bzRad * 0.52 * Math.min(1, 0.32 + 0.68 * calcUpperW(shoulderY));
+        const [rxArm, ryArm] = rotate2D(x - shoulderX, y - shoulderY, 0, 0, shRoll);
+        x = liveShX + rxArm;
+        y = liveShY + ryArm;
+      } else if (id === 'arm_R_raised' || id === 'arm_L_raised') {
+        const isLeft = id === 'arm_L_raised';
+        const shoulderX = part.meta.pivot[0] * W;
+        const shoulderY = part.meta.pivot[1] * H;
+        const armParam = Math.max(-1, Math.min(1, (isLeft ? p.ParamArmL : p.ParamArmR) || 0));
+        const bendParam = Math.max(-1, Math.min(1, (isLeft ? p.ParamArmLBend : p.ParamArmRBend) || 0));
+
+        // 1. Waving forearm & palm-forward hand articulation around raised elbow anchor:
+        //    Mask strictly to the outer forearm/hand side of the U-shaped raised arm so the inner shoulder cap stays 100% locked!
+        const outerMask = isLeft ? smoothstep(0.28, 0.56, u) : smoothstep(0.72, 0.44, u);
+        const waveW = smoothstep(0.84, 0.32, v) * outerMask;
+        if (waveW > 0.001) {
+          const wavePivotX = b.x + b.w * (isLeft ? 0.48 : 0.52);
+          const wavePivotY = b.y + b.h * 0.78;
+          const waveAngle = (bendParam - 0.68) * 0.44 * (isLeft ? -1 : 1) * waveW;
+          [x, y] = rotate2D(x, y, wavePivotX, wavePivotY, waveAngle);
+        }
+
+        // 2. Velocity-matched lift-in sweep + subtle breath/physics bob around shoulder pivot
+        const breathSwing = (breath - 0.5) * 0.032 * (isLeft ? -1 : 1);
+        const physicsSwing = p.ParamCameraSway * 0.035;
+        const liftIn = (armParam - 0.85) * 0.34 * (isLeft ? -1 : 1);
+        [x, y] = rotate2D(x, y, shoulderX, shoulderY, liftIn + breathSwing + physicsSwing);
+
+        // Subtle anime scale-pop on high energetic cheer/wave peaks while keeping shoulder pivot locked
+        const cheerPop = Math.max(0, armParam - 0.84) * 0.12;
+        if (cheerPop > 0.0005) {
+          y = shoulderY + (y - shoulderY) * (1 + cheerPop);
+        }
+
+        // 3. Torso FK lock so raised shoulder stays 100% anchored during jumps, sways, and cheers
         const [liveShX, liveShY] = evalBodyPoint(shoulderX, shoulderY, 1.0, true);
         const shRoll = bzRad * 0.52 * Math.min(1, 0.32 + 0.68 * calcUpperW(shoulderY));
         const [rxArm, ryArm] = rotate2D(x - shoulderX, y - shoulderY, 0, 0, shRoll);
@@ -713,10 +790,33 @@ export class Live2DWebGLRenderer {
         [x, y] = rotate2D(x, y, rootX, rootY, p.ParamCameraSway * 0.065);
         [x, y] = evalBodyPoint(x, y, 1.16, true);
       } else if (id === 'back_hair') {
+        // Crown-locked, gravity-hanging back_hair deformer (supports short bob through knee-length hair)
         const [wdx, wdy] = evalCubicWarpDelta(u, v, this.warpDx, this.warpDy);
         x += wdx;
         y += wdy;
-        [x, y] = applyHeadTransform(x, y, -0.45, -0.32, 0.04);
+
+        const hangW = smoothstep(0.14, 0.68, v);
+        // Crown tracks skull tightly (zero gap on AngleY > 0 or AngleX turns); lower drape provides depth parallax
+        const parallaxX = -0.10 - 0.20 * hangW;
+        const parallaxY = 0.22 - 0.38 * hangW;
+        // Progressive gravity counter-rotation so long hair hangs vertically instead of swinging like a rigid plank
+        const rollKeep = 1 - hangW * (0.68 + backHairLenRatio * 0.24);
+        const effRoll = totalHeadRoll * rollKeep;
+
+        let rx = x - headBase0X + ax * 14.5 * parallaxX;
+        let ry = y - headBase0Y - ay * 10.5 * parallaxY;
+        const shrinkX = 1 - Math.abs(ax) * (0.04 * (1 - hangW * 0.5));
+        rx *= shrinkX;
+        // Subtle aerodynamic outward flare on lower drape during upward jump/shock float
+        if (bodyOffsetY > 0.001 && hangW > 0.001) {
+          rx += (bx0 - headBase0X) * bodyOffsetY * 0.028 * hangW * (0.35 + backHairLenRatio * 0.65);
+        }
+
+        const [rotX, rotY] = rotate2D(rx, ry, 0, 0, effRoll);
+        x = liveHeadPivotX + rotX;
+        y = liveHeadPivotY + rotY;
+        // Subtle vertical gravity lag on lower drape during jumps/bows (zero vertical lag at crown)
+        y += bodyOffsetY * 10.0 * hangW * (0.4 + backHairLenRatio * 0.6);
       } else if (id === 'kemono_ear_L' || id === 'kemono_ear_R') {
         const isLeft = id === 'kemono_ear_L';
         const earPivotX = part.meta.pivot[0] * W;

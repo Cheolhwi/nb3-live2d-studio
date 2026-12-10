@@ -36,6 +36,7 @@ const LAYER_ITEMS = [
   { id: 'body_inner', label: '内搭躯干与腿' },
   { id: 'outerwear', label: '外套主体' },
   { id: 'arms_sleeves', label: '双臂与袖子' },
+  { id: 'arms_raised', label: '举手挥舞双臂' },
   { id: 'back_hair', label: '后发轮廓' },
   { id: 'hair_bangs', label: '前刘海发冠' },
   { id: 'hair_sides', label: '左右侧发' },
@@ -208,7 +209,7 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
         <div className="grid grid-cols-3 border border-[var(--line)] text-[12px]">
           {[
             ['01', '上传角色立绘', '选择正面图或设定图'],
-            ['02', 'NB3 像素锁定拆层', '16 组隔离 + 自动防放大重试'],
+            ['02', 'NB3 像素锁定拆层', '17 组隔离 + 自动防放大重试'],
             ['03', '2K 抠像与自动绑定', '生成 40+ 部件并载入舞台'],
           ].map(([num, title, desc], idx) => (
             <div

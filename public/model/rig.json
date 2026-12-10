@@ -91,11 +91,33 @@
       "opacity": 1
     },
     {
+      "id": "arm_R_raised",
+      "name": "Right Raised Waving Arm",
+      "nameZh": "右举手挥舞臂",
+      "group": "body",
+      "zIndex": 3,
+      "pivot": [
+        0.3367579908675799,
+        0.351027397260274
+      ],
+      "meshCols": 12,
+      "meshRows": 16,
+      "src": "./model/parts/arm_R_raised.png",
+      "bounds": {
+        "x": 88,
+        "y": 291,
+        "w": 252,
+        "h": 409
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
       "id": "arm_L",
       "name": "Left Puffy Sleeve & Hand",
       "nameZh": "左臂与蓬蓬袖",
       "group": "body",
-      "zIndex": 3,
+      "zIndex": 4,
       "pivot": [
         0.66324200913242,
         0.351027397260274
@@ -113,11 +135,33 @@
       "opacity": 1
     },
     {
+      "id": "arm_L_raised",
+      "name": "Left Raised Waving Arm",
+      "nameZh": "左举手挥舞臂",
+      "group": "body",
+      "zIndex": 5,
+      "pivot": [
+        0.66324200913242,
+        0.351027397260274
+      ],
+      "meshCols": 12,
+      "meshRows": 16,
+      "src": "./model/parts/arm_L_raised.png",
+      "bounds": {
+        "x": 537,
+        "y": 291,
+        "w": 251,
+        "h": 361
+      },
+      "visible": true,
+      "opacity": 1
+    },
+    {
       "id": "body_inner",
       "name": "Inner Crop Tee & Cargo Pants",
       "nameZh": "内搭躯干与工装裤",
       "group": "body",
-      "zIndex": 4,
+      "zIndex": 6,
       "pivot": [
         0.5,
         0.3296232876712329
@@ -139,7 +183,7 @@
       "name": "Dynamic Chin Shadow",
       "nameZh": "动态下颌颈影",
       "group": "body",
-      "zIndex": 5,
+      "zIndex": 7,
       "pivot": [
         0.5,
         0.2902397260273973
@@ -162,7 +206,7 @@
       "name": "Streetwear Hoodie Jacket",
       "nameZh": "撞色机能连帽外套",
       "group": "body",
-      "zIndex": 6,
+      "zIndex": 8,
       "pivot": [
         0.5,
         0.3424657534246575
@@ -184,7 +228,7 @@
       "name": "Hip Pouch & Puppy Plush",
       "nameZh": "腰包与小狗挂件（布料物理）",
       "group": "accessory",
-      "zIndex": 7,
+      "zIndex": 9,
       "pivot": [
         0.3938356164383562,
         0.6078767123287672
@@ -206,7 +250,7 @@
       "name": "Crossbody Strap & Retro Camera",
       "nameZh": "斜挎肩带与复古相机",
       "group": "accessory",
-      "zIndex": 8,
+      "zIndex": 10,
       "pivot": [
         0.4309360730593607,
         0.3253424657534247
@@ -228,7 +272,7 @@
       "name": "Right Fluffy Wolf Ear",
       "nameZh": "右蓬松狼耳（弹簧物理）",
       "group": "accessory",
-      "zIndex": 9,
+      "zIndex": 11,
       "pivot": [
         0.4366438356164384,
         0.12628424657534246
@@ -250,7 +294,7 @@
       "name": "Left Fluffy Wolf Ear",
       "nameZh": "左蓬松狼耳（弹簧物理）",
       "group": "accessory",
-      "zIndex": 10,
+      "zIndex": 12,
       "pivot": [
         0.5633561643835616,
         0.12628424657534246
@@ -272,7 +316,7 @@
       "name": "Right Ear (Rear Parallax)",
       "nameZh": "右耳（反视差景深）",
       "group": "head",
-      "zIndex": 11,
+      "zIndex": 13,
       "pivot": [
         0.4195205479452055,
         0.22902397260273974
@@ -294,7 +338,7 @@
       "name": "Left Ear (Rear Parallax)",
       "nameZh": "左耳（反视差景深）",
       "group": "head",
-      "zIndex": 12,
+      "zIndex": 14,
       "pivot": [
         0.5810502283105022,
         0.22902397260273974
@@ -316,7 +360,7 @@
       "name": "Earless Face (4x4 Bezier)",
       "nameZh": "无耳脸部底模（四阶贝塞尔）",
       "group": "head",
-      "zIndex": 13,
+      "zIndex": 15,
       "pivot": [
         0.5,
         0.2825342465753425
@@ -338,7 +382,7 @@
       "name": "Nose (+2.5D Parallax)",
       "nameZh": "鼻尖（高景深视差）",
       "group": "face",
-      "zIndex": 14,
+      "zIndex": 16,
       "pivot": [
         0.5,
         0.23544520547945205
@@ -360,7 +404,7 @@
       "name": "Right Sclera (Mask)",
       "nameZh": "右眼眼白（蒙版）",
       "group": "face",
-      "zIndex": 15,
+      "zIndex": 17,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -382,7 +426,7 @@
       "name": "Left Sclera (Mask)",
       "nameZh": "左眼眼白（蒙版）",
       "group": "face",
-      "zIndex": 16,
+      "zIndex": 18,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -404,7 +448,7 @@
       "name": "Right Iris (Complete Oval)",
       "nameZh": "右眼完整虹膜（果冻物理）",
       "group": "face",
-      "zIndex": 17,
+      "zIndex": 19,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -427,7 +471,7 @@
       "name": "Left Iris (Complete Oval)",
       "nameZh": "左眼完整虹膜（果冻物理）",
       "group": "face",
-      "zIndex": 18,
+      "zIndex": 20,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -450,7 +494,7 @@
       "name": "Right Sub-Sparkle",
       "nameZh": "右眼薄荷次高光",
       "group": "face",
-      "zIndex": 19,
+      "zIndex": 21,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -473,7 +517,7 @@
       "name": "Left Sub-Sparkle",
       "nameZh": "左眼薄荷次高光",
       "group": "face",
-      "zIndex": 20,
+      "zIndex": 22,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -496,7 +540,7 @@
       "name": "Right Jelly Highlight",
       "nameZh": "右眼果冻主高光",
       "group": "face",
-      "zIndex": 21,
+      "zIndex": 23,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -519,7 +563,7 @@
       "name": "Left Jelly Highlight",
       "nameZh": "左眼果冻主高光",
       "group": "face",
-      "zIndex": 22,
+      "zIndex": 24,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -542,7 +586,7 @@
       "name": "Right Starry Overlay",
       "nameZh": "右眼星芒（星星眼）",
       "group": "face",
-      "zIndex": 23,
+      "zIndex": 25,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -565,7 +609,7 @@
       "name": "Left Starry Overlay",
       "nameZh": "左眼星芒（星星眼）",
       "group": "face",
-      "zIndex": 24,
+      "zIndex": 26,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -588,7 +632,7 @@
       "name": "Right Lower Lash",
       "nameZh": "右眼下睫毛",
       "group": "face",
-      "zIndex": 25,
+      "zIndex": 27,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -610,7 +654,7 @@
       "name": "Left Lower Lash",
       "nameZh": "左眼下睫毛",
       "group": "face",
-      "zIndex": 26,
+      "zIndex": 28,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -632,7 +676,7 @@
       "name": "Right Upper Lash & Fold",
       "nameZh": "右眼上睫毛与眼褶（路径变形）",
       "group": "face",
-      "zIndex": 27,
+      "zIndex": 29,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -654,7 +698,7 @@
       "name": "Left Upper Lash & Fold",
       "nameZh": "左眼上睫毛与眼褶（路径变形）",
       "group": "face",
-      "zIndex": 28,
+      "zIndex": 30,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -676,7 +720,7 @@
       "name": "Right Closed Smile",
       "nameZh": "右眼微笑闭眼",
       "group": "face",
-      "zIndex": 29,
+      "zIndex": 31,
       "pivot": [
         0.4559252038124587,
         0.21528416040981005
@@ -698,7 +742,7 @@
       "name": "Left Closed Smile",
       "nameZh": "左眼微笑闭眼",
       "group": "face",
-      "zIndex": 30,
+      "zIndex": 32,
       "pivot": [
         0.5433151067700593,
         0.21527130447704737
@@ -720,7 +764,7 @@
       "name": "Mouth Cavity (Mask)",
       "nameZh": "口腔内壁（蒙版）",
       "group": "face",
-      "zIndex": 31,
+      "zIndex": 33,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -742,7 +786,7 @@
       "name": "Mouth Tongue",
       "nameZh": "舌头（蒙版裁剪）",
       "group": "face",
-      "zIndex": 32,
+      "zIndex": 34,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -765,7 +809,7 @@
       "name": "Upper Teeth",
       "nameZh": "上排牙齿（蒙版裁剪）",
       "group": "face",
-      "zIndex": 33,
+      "zIndex": 35,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -788,7 +832,7 @@
       "name": "Open Lip Outline",
       "nameZh": "张口唇线（A/I/E）",
       "group": "face",
-      "zIndex": 34,
+      "zIndex": 36,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -810,7 +854,7 @@
       "name": "Rounded Pout O/U",
       "nameZh": "嘟嘴圆唇（O/U 专用）",
       "group": "face",
-      "zIndex": 35,
+      "zIndex": 37,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -832,7 +876,7 @@
       "name": "Closed Lip Line",
       "nameZh": "闭口微笑唇线",
       "group": "face",
-      "zIndex": 36,
+      "zIndex": 38,
       "pivot": [
         0.4994292237442922,
         0.257277397260274
@@ -854,7 +898,7 @@
       "name": "Right Eyebrow (Path)",
       "nameZh": "右眉毛（三点曲线）",
       "group": "face",
-      "zIndex": 37,
+      "zIndex": 39,
       "pivot": [
         0.4520547945205479,
         0.1832191780821918
@@ -876,7 +920,7 @@
       "name": "Left Eyebrow (Path)",
       "nameZh": "左眉毛（三点曲线）",
       "group": "face",
-      "zIndex": 38,
+      "zIndex": 40,
       "pivot": [
         0.547945205479452,
         0.1832191780821918
@@ -898,7 +942,7 @@
       "name": "Right Side Hair & Tuft",
       "nameZh": "右侧发与扎发（三段摆）",
       "group": "hair",
-      "zIndex": 39,
+      "zIndex": 41,
       "pivot": [
         0.4252283105022831,
         0.12414383561643835
@@ -920,7 +964,7 @@
       "name": "Left Side Hair & Tuft",
       "nameZh": "左侧发与扎发（三段摆）",
       "group": "hair",
-      "zIndex": 40,
+      "zIndex": 42,
       "pivot": [
         0.5753424657534246,
         0.12414383561643835
@@ -942,7 +986,7 @@
       "name": "Heart Earring (Pendulum)",
       "nameZh": "爱心耳环（微摆物理）",
       "group": "accessory",
-      "zIndex": 41,
+      "zIndex": 43,
       "pivot": [
         0.4246575342465753,
         0.2534246575342466
@@ -964,7 +1008,7 @@
       "name": "Center Bangs & Crown",
       "nameZh": "中刘海与头顶发冠",
       "group": "hair",
-      "zIndex": 42,
+      "zIndex": 44,
       "pivot": [
         0.5,
         0.10273972602739725

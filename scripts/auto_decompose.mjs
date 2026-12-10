@@ -28,6 +28,9 @@ const MASTER_FROM_ANY_POSE_PROMPT =
   'POSE: head completely upright with zero tilt, wide open eyes looking straight forward, gentle closed smile, BOTH arms symmetrically lowered outward at a 25-degree angle away from the torso so sleeves and hands do NOT overlap the jacket/hips. ' +
   'BACKGROUND: 100% solid uniform pure neon magenta (#FF00FF) flat background ONLY — NO gradients, NO shadows, NO sparkles, NO hearts, NO text, NO watermarks.';
 
+export const ARMS_RAISED_PROMPT =
+  'LIVE2D POSE-SWAP PART ISOLATION (PIXEL-LOCKED SHOULDERS): Keep the EXACT same 3:4 canvas framing, scale, character outfit, jacket/sleeve/cuff design, hand skin tone, anime cel-shading, and EXACT left & right shoulder socket pixel coordinates as the input reference image! Output ONLY BOTH raised waving/cheering arms (left arm and right arm) on a 100% solid uniform pure neon magenta (#FF00FF) flat background. POSE OF BOTH ARMS: Both upper arms lift outward slightly at ~45 degrees from the EXACT original shoulder sockets, elbows bend cleanly upward ~90 degrees so both forearms point vertically UPWARD beside the character\'s cheeks/ears (staying comfortably INSIDE the 3:4 canvas margins with generous padding from the left and right edges!), and BOTH open waving hands have PALMS FACING FORWARD toward the viewer with cute relaxed open fingers and anatomically correct thumbs pointing inward toward the face. Sleeve fabrics, cuffs, pockets, and any sleeve straps drape naturally DOWNWARD with gravity. Extend smooth rounded shoulder caps slightly inward at the exact original shoulder socket positions so they tuck cleanly behind the torso/jacket. COMPLETELY ERASE head, hair, face, neck, torso, jacket front panels, inner shirt, pants/skirt, legs, crossbody bags/straps, and tail — ONLY the two isolated raised arms & hands floating on 100% solid #FF00FF magenta!';
+
 export const UNIVERSAL_LAYERS = [
   {
     id: 'face_base',
@@ -57,6 +60,13 @@ export const UNIVERSAL_LAYERS = [
     maxAreaRatio: 0.55,
     prompt:
       'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY BOTH arms, sleeves, and hands from upper shoulder seams down to fingertips on a 100% solid uniform pure neon magenta (#FF00FF) background. Inpaint smooth rounded shoulder caps at the top of each shoulder/sleeve so they tuck cleanly behind the torso. COMPLETELY ERASE torso, jacket front panels, inner shirt, pants/skirt, head, hair, bags, straps, and tail.',
+  },
+  {
+    id: 'arms_raised',
+    label: '举手挥舞双臂',
+    optional: true,
+    maxAreaRatio: 0.45,
+    prompt: ARMS_RAISED_PROMPT,
   },
   {
     id: 'back_hair',
@@ -295,7 +305,7 @@ export async function runAutoDecompose({
       });
       fs.writeFileSync(masterPath, masterBuf);
       completed += 1;
-      emit({ stage: 'master', layerId: 'master_front', status: 'done', message: '正面基准图生成完成，按 4 req/min 节流顺序执行 16 组部件隔离...' });
+      emit({ stage: 'master', layerId: 'master_front', status: 'done', message: `正面基准图生成完成，按 4 req/min 节流顺序执行 ${UNIVERSAL_LAYERS.length} 组部件隔离...` });
     }
 
     // Stage 2: Rate-limited universal layer isolation with automatic anti-zoom QA retry & checkpoint resume

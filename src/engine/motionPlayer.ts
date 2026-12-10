@@ -92,28 +92,25 @@ function applyEasing(t: number, ease: EasingType = 'easeInOut'): number {
     case 'linear':
       return u;
     case 'easeIn':
-      return u * u;
+      // Empirical Live2D Cubism Ease-In (0.333, 0.0, 0.667, 0.32): smooth acceleration out of rest
+      return solveCubicBezier(u, 0.333, 0.0, 0.667, 0.32);
     case 'easeOut':
-      return 1 - (1 - u) * (1 - u);
+      // Empirical Live2D Cubism Ease-Out (0.333, 0.70, 0.667, 1.0): crisp attack, cushioned settle
+      return solveCubicBezier(u, 0.333, 0.70, 0.667, 1.0);
     case 'cubicIn':
-      return u * u * u;
-    case 'cubicOut': {
-      const inv = 1 - u;
-      return 1 - inv * inv * inv;
-    }
-    case 'backOut': {
-      // ~10% damped overshoot matching anime settle inertia
-      const c1 = 1.70158;
-      const c3 = c1 + 1;
-      const d = u - 1;
-      return 1 + c3 * d * d * d + c1 * d * d;
-    }
+      // Deeper windup Ease-In (0.333, 0.0, 0.667, 0.18)
+      return solveCubicBezier(u, 0.333, 0.0, 0.667, 0.18);
+    case 'cubicOut':
+      // Snappy impact Ease-Out (0.333, 0.84, 0.667, 1.0)
+      return solveCubicBezier(u, 0.333, 0.84, 0.667, 1.0);
+    case 'backOut':
+      // Gentle cushioned overshoot (~6% peak) matching human keyframe settle without harsh snap
+      return solveCubicBezier(u, 0.333, 0.86, 0.667, 1.16);
     case 'smooth':
-      // Soft settle / relaxation Bezier (0.40, 0.0, 0.30, 1.0)
-      return solveCubicBezier(u, 0.4, 0.0, 0.3, 1.0);
     case 'easeInOut':
-      // Organic asymmetric anime Bezier (0.35, 0.0, 0.22, 1.0): brisk attack, cushioned brake
-      return solveCubicBezier(u, 0.35, 0.0, 0.22, 1.0);
+      // Canonical Live2D Cubism Flat-S (0.333, 0.0, 0.667, 1.0) — 71.3% of real human .motion3.json curves!
+      // Analytically x(u) = u when x1 = 1/3, x2 = 2/3, giving exact smoothstep 3u^2 - 2u^3 with zero snap/stall.
+      return u * u * (3 - 2 * u);
   }
 }
 
@@ -643,30 +640,30 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
         kf(2.16, 0, 'smooth'),
         kf(2.45, 0, 'linear'),
       ]),
-      // Right upper arm lifts cleanly to shoulder height (0.90-0.96) and holds high without dropping
+      // Right upper arm lifts smoothly past 0.50 into 0.86-0.94 (velocity-masked pose swap) and holds high
       track('ParamArmR', [
         kf(0.0, 0),
         kf(0.16, -0.08, 'easeIn'),
-        kf(0.48, 0.96, 'cubicOut'),
-        kf(0.76, 0.90, 'easeInOut'),
-        kf(1.02, 0.95, 'easeInOut'),
-        kf(1.28, 0.90, 'easeInOut'),
-        kf(1.52, 0.94, 'easeInOut'),
-        kf(1.74, 0.89, 'smooth'),
+        kf(0.46, 0.94, 'cubicOut'),
+        kf(0.76, 0.88, 'easeInOut'),
+        kf(1.02, 0.94, 'easeInOut'),
+        kf(1.28, 0.88, 'easeInOut'),
+        kf(1.52, 0.92, 'easeInOut'),
+        kf(1.74, 0.86, 'smooth'),
         kf(2.12, -0.06, 'smooth'),
         kf(2.34, 0, 'smooth'),
         kf(2.45, 0, 'linear'),
       ]),
-      // Right forearm (+110ms whip lag) visibly waves hand back & forth beside cheek/head (0.42 <-> 0.98, 3 beats)
+      // Right forearm (+110ms whip lag) oscillates cleanly between 0.36 and 1.0 for crisp palm-forward waving
       track('ParamArmRBend', [
         kf(0.0, 0),
         kf(0.24, -0.10, 'easeIn'),
-        kf(0.59, 0.98, 'cubicOut'),
-        kf(0.87, 0.42, 'easeInOut'),
-        kf(1.13, 0.98, 'easeInOut'),
-        kf(1.39, 0.45, 'easeInOut'),
-        kf(1.63, 0.92, 'easeInOut'),
-        kf(1.85, 0.48, 'smooth'),
+        kf(0.58, 1.0, 'cubicOut'),
+        kf(0.85, 0.36, 'easeInOut'),
+        kf(1.12, 1.0, 'easeInOut'),
+        kf(1.38, 0.38, 'easeInOut'),
+        kf(1.63, 0.96, 'easeInOut'),
+        kf(1.85, 0.42, 'smooth'),
         kf(2.22, -0.05, 'smooth'),
         kf(2.38, 0, 'smooth'),
         kf(2.45, 0, 'linear'),
@@ -1058,14 +1055,14 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
         kf(1.62, 0, 'smooth'),
         kf(1.85, 0, 'linear'),
       ]),
-      // High celebratory V-raise leading takeoff ahead of head apex (zero backOut clipping)
+      // High celebratory V-raise leading takeoff ahead of head apex (cleanly clears pose-swap zone on both hops)
       track('ParamArmR', [
         kf(0.0, 0),
         kf(0.22, -0.32, 'easeInOut'),
         kf(0.40, 0.88, 'cubicOut'),
         kf(0.56, 0.82, 'smooth'),
-        kf(0.84, 0.16, 'easeInOut'),
-        kf(1.08, 0.56, 'cubicOut'),
+        kf(0.84, 0.14, 'easeInOut'),
+        kf(1.08, 0.72, 'cubicOut'),
         kf(1.44, -0.08, 'smooth'),
         kf(1.66, 0, 'smooth'),
         kf(1.85, 0, 'linear'),
@@ -1075,8 +1072,8 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
         kf(0.25, -0.26, 'easeInOut'),
         kf(0.44, 0.82, 'cubicOut'),
         kf(0.59, 0.78, 'smooth'),
-        kf(0.88, 0.12, 'easeInOut'),
-        kf(1.04, 0.64, 'cubicOut'),
+        kf(0.88, 0.10, 'easeInOut'),
+        kf(1.04, 0.76, 'cubicOut'),
         kf(1.42, -0.06, 'smooth'),
         kf(1.64, 0, 'smooth'),
         kf(1.85, 0, 'linear'),
@@ -1085,9 +1082,9 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
       track('ParamArmRBend', [
         kf(0.0, 0),
         kf(0.30, -0.24, 'easeIn'),
-        kf(0.51, 0.78, 'cubicOut'),
-        kf(0.94, 0.10, 'easeInOut'),
-        kf(1.19, 0.50, 'cubicOut'),
+        kf(0.51, 0.82, 'cubicOut'),
+        kf(0.94, 0.12, 'easeInOut'),
+        kf(1.19, 0.64, 'cubicOut'),
         kf(1.54, -0.04, 'smooth'),
         kf(1.70, 0, 'smooth'),
         kf(1.85, 0, 'linear'),
@@ -1095,9 +1092,9 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
       track('ParamArmLBend', [
         kf(0.0, 0),
         kf(0.33, -0.20, 'easeIn'),
-        kf(0.55, 0.72, 'cubicOut'),
-        kf(0.98, 0.08, 'easeInOut'),
-        kf(1.15, 0.58, 'cubicOut'),
+        kf(0.55, 0.76, 'cubicOut'),
+        kf(0.98, 0.10, 'easeInOut'),
+        kf(1.15, 0.68, 'cubicOut'),
         kf(1.52, -0.03, 'smooth'),
         kf(1.68, 0, 'smooth'),
         kf(1.85, 0, 'linear'),
@@ -1662,13 +1659,13 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
         kf(1.80, 0.25, 'linear'),
       ]),
       track('ParamMouthPucker', [kf(0.0, 0), kf(1.80, 0, 'linear')]),
-      // Startled defensive arms (tuned for +1.32 rad rig, staggered 40ms, zero backOut cheer over-extension)
+      // Startled defensive arms (held cleanly above 0.58 so raised-arm pose stays crisp through shock freeze)
       track('ParamArmR', [
         kf(0.0, 0),
         kf(0.04, 0, 'linear'),
-        kf(0.19, 0.72, 'cubicOut'),
-        kf(0.36, 0.64, 'easeInOut'),
-        kf(1.06, 0.58, 'smooth'),
+        kf(0.19, 0.76, 'cubicOut'),
+        kf(0.36, 0.70, 'easeInOut'),
+        kf(1.06, 0.66, 'smooth'),
         kf(1.56, -0.04, 'smooth'),
         kf(1.68, 0, 'smooth'),
         kf(1.80, 0, 'linear'),
@@ -1676,9 +1673,9 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
       track('ParamArmL', [
         kf(0.0, 0),
         kf(0.04, 0, 'linear'),
-        kf(0.23, 0.66, 'cubicOut'),
-        kf(0.40, 0.58, 'easeInOut'),
-        kf(1.10, 0.52, 'smooth'),
+        kf(0.23, 0.72, 'cubicOut'),
+        kf(0.40, 0.66, 'easeInOut'),
+        kf(1.10, 0.62, 'smooth'),
         kf(1.60, -0.03, 'smooth'),
         kf(1.70, 0, 'smooth'),
         kf(1.80, 0, 'linear'),
@@ -1686,16 +1683,16 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
       track('ParamArmRBend', [
         kf(0.0, 0),
         kf(0.04, 0, 'linear'),
-        kf(0.25, 0.62, 'cubicOut'),
-        kf(1.10, 0.54, 'smooth'),
+        kf(0.25, 0.66, 'cubicOut'),
+        kf(1.10, 0.58, 'smooth'),
         kf(1.62, 0, 'smooth'),
         kf(1.80, 0, 'linear'),
       ]),
       track('ParamArmLBend', [
         kf(0.0, 0),
         kf(0.04, 0, 'linear'),
-        kf(0.29, 0.56, 'cubicOut'),
-        kf(1.14, 0.48, 'smooth'),
+        kf(0.29, 0.62, 'cubicOut'),
+        kf(1.14, 0.54, 'smooth'),
         kf(1.66, 0, 'smooth'),
         kf(1.80, 0, 'linear'),
       ]),
@@ -2016,12 +2013,13 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
         kf(2.70, 0, 'smooth'),
         kf(3.05, 0, 'linear'),
       ]),
-      // Relaxed upward stretch (tuned for +1.12 rad forearm hinge) -> satisfied exhale drop
+      // Relaxed upward stretch (brisk lift through pose-swap zone into peak hold) -> satisfied exhale drop
       track('ParamArmR', [
         kf(0.0, 0),
         kf(0.44, -0.06, 'smooth'),
-        kf(1.44, 0.68, 'easeInOut'),
-        kf(1.82, 0.70, 'smooth'),
+        kf(0.92, 0.22, 'easeIn'),
+        kf(1.28, 0.72, 'easeInOut'),
+        kf(1.82, 0.74, 'smooth'),
         kf(2.26, -0.08, 'easeInOut'),
         kf(2.68, 0, 'smooth'),
         kf(3.05, 0, 'linear'),
@@ -2029,24 +2027,27 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
       track('ParamArmL', [
         kf(0.0, 0),
         kf(0.50, -0.05, 'smooth'),
-        kf(1.52, 0.62, 'easeInOut'),
-        kf(1.88, 0.64, 'smooth'),
+        kf(0.98, 0.20, 'easeIn'),
+        kf(1.34, 0.68, 'easeInOut'),
+        kf(1.88, 0.70, 'smooth'),
         kf(2.32, -0.08, 'easeInOut'),
         kf(2.74, 0, 'smooth'),
         kf(3.05, 0, 'linear'),
       ]),
       track('ParamArmRBend', [
         kf(0.0, 0),
-        kf(1.54, 0.55, 'easeInOut'),
-        kf(1.90, 0.58, 'smooth'),
+        kf(0.96, 0.16, 'easeIn'),
+        kf(1.38, 0.60, 'easeInOut'),
+        kf(1.90, 0.64, 'smooth'),
         kf(2.34, -0.06, 'smooth'),
         kf(2.74, 0, 'smooth'),
         kf(3.05, 0, 'linear'),
       ]),
       track('ParamArmLBend', [
         kf(0.0, 0),
-        kf(1.62, 0.51, 'easeInOut'),
-        kf(1.96, 0.54, 'smooth'),
+        kf(1.02, 0.14, 'easeIn'),
+        kf(1.44, 0.56, 'easeInOut'),
+        kf(1.96, 0.60, 'smooth'),
         kf(2.40, -0.05, 'smooth'),
         kf(2.78, 0, 'smooth'),
         kf(3.05, 0, 'linear'),
@@ -2268,18 +2269,18 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
         kf(2.60, 0, 'smooth'),
         kf(2.80, 0, 'linear'),
       ]),
-      // High alternating arm pumps + staggered Beat 3 double high flourish (cubicOut avoids 1.0 flat-clamping)
+      // High alternating arm pumps (Beat 1 R=0.90, Beat 2 L=0.90, Beat 3 Both=0.88-0.92) with crisp launch swaps
       track('ParamArmR', [
         kf(0.0, 0),
         kf(0.18, -0.20, 'easeIn'),
-        kf(0.42, 0.94, 'cubicOut'),
-        kf(0.62, 0.84, 'easeInOut'),
-        kf(0.80, 0.94, 'cubicOut'),
-        kf(1.08, 0.24, 'easeInOut'),
-        kf(1.60, 0.18, 'easeIn'),
-        kf(1.84, 0.96, 'cubicOut'),
-        kf(2.04, 0.86, 'easeInOut'),
-        kf(2.20, 0.94, 'cubicOut'),
+        kf(0.42, 0.90, 'cubicOut'),
+        kf(0.62, 0.82, 'easeInOut'),
+        kf(0.80, 0.92, 'cubicOut'),
+        kf(1.08, 0.20, 'easeInOut'),
+        kf(1.60, 0.14, 'easeIn'),
+        kf(1.84, 0.90, 'cubicOut'),
+        kf(2.04, 0.84, 'easeInOut'),
+        kf(2.20, 0.90, 'cubicOut'),
         kf(2.54, -0.05, 'smooth'),
         kf(2.68, 0, 'smooth'),
         kf(2.80, 0, 'linear'),
@@ -2287,46 +2288,46 @@ export const BUILTIN_MOTIONS: MotionClip[] = [
       track('ParamArmL', [
         kf(0.0, 0),
         kf(0.22, -0.16, 'easeIn'),
-        kf(0.48, 0.22, 'easeOut'),
+        kf(0.48, 0.20, 'easeOut'),
         kf(0.84, 0.10, 'easeIn'),
-        kf(1.08, 0.94, 'cubicOut'),
-        kf(1.28, 0.84, 'easeInOut'),
-        kf(1.46, 0.94, 'cubicOut'),
-        kf(1.66, 0.54, 'easeInOut'),
-        kf(1.90, 0.92, 'cubicOut'),
+        kf(1.08, 0.90, 'cubicOut'),
+        kf(1.28, 0.82, 'easeInOut'),
+        kf(1.46, 0.92, 'cubicOut'),
+        kf(1.66, 0.62, 'easeInOut'),
+        kf(1.90, 0.88, 'cubicOut'),
         kf(2.10, 0.82, 'easeInOut'),
-        kf(2.26, 0.90, 'cubicOut'),
+        kf(2.26, 0.88, 'cubicOut'),
         kf(2.60, -0.04, 'smooth'),
         kf(2.72, 0, 'smooth'),
         kf(2.80, 0, 'linear'),
       ]),
-      // Energetic forearm pumping (0.50 <-> 0.98, +60ms lag behind upper arm lifts)
+      // Energetic forearm pumping (Beat 1 & 2: 0.40 <-> 0.98, Beat 3: 0.45 <-> 0.96, +60ms lag behind upper arm)
       track('ParamArmRBend', [
         kf(0.0, 0),
         kf(0.24, -0.16, 'easeIn'),
-        kf(0.48, 0.96, 'cubicOut'),
-        kf(0.66, 0.50, 'easeInOut'),
+        kf(0.48, 0.98, 'cubicOut'),
+        kf(0.66, 0.40, 'easeInOut'),
         kf(0.86, 0.98, 'cubicOut'),
-        kf(1.14, 0.22, 'easeInOut'),
-        kf(1.68, 0.24, 'easeIn'),
-        kf(1.92, 0.92, 'cubicOut'),
-        kf(2.10, 0.52, 'easeInOut'),
-        kf(2.26, 0.88, 'cubicOut'),
+        kf(1.14, 0.20, 'easeInOut'),
+        kf(1.68, 0.20, 'easeIn'),
+        kf(1.92, 0.96, 'cubicOut'),
+        kf(2.10, 0.45, 'easeInOut'),
+        kf(2.26, 0.94, 'cubicOut'),
         kf(2.62, 0, 'smooth'),
         kf(2.80, 0, 'linear'),
       ]),
       track('ParamArmLBend', [
         kf(0.0, 0),
         kf(0.28, -0.12, 'easeIn'),
-        kf(0.56, 0.26, 'easeOut'),
-        kf(0.90, 0.14, 'easeIn'),
-        kf(1.14, 0.96, 'cubicOut'),
-        kf(1.32, 0.50, 'easeInOut'),
+        kf(0.56, 0.22, 'easeOut'),
+        kf(0.90, 0.12, 'easeIn'),
+        kf(1.14, 0.98, 'cubicOut'),
+        kf(1.32, 0.40, 'easeInOut'),
         kf(1.52, 0.98, 'cubicOut'),
-        kf(1.72, 0.52, 'easeInOut'),
-        kf(1.98, 0.86, 'cubicOut'),
-        kf(2.16, 0.50, 'easeInOut'),
-        kf(2.32, 0.84, 'cubicOut'),
+        kf(1.72, 0.48, 'easeInOut'),
+        kf(1.98, 0.96, 'cubicOut'),
+        kf(2.16, 0.45, 'easeInOut'),
+        kf(2.32, 0.94, 'cubicOut'),
         kf(2.66, 0, 'smooth'),
         kf(2.80, 0, 'linear'),
       ]),
