@@ -15,7 +15,10 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
+import { loadLocalEnv } from '../scripts/nb3_client.mjs';
 import { runAutoDecompose } from '../scripts/auto_decompose.mjs';
+
+loadLocalEnv();
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');

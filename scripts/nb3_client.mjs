@@ -4,6 +4,27 @@ import path from 'path';
 const DEFAULT_API_URL = 'https://nano-banana-pro-studio-2.ai.studio/api/v1/image';
 const DEFAULT_MODEL = 'gemini-nano-banana-3';
 
+// Auto-load local .env (gitignored) without external dependencies
+export function loadLocalEnv(rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')) {
+  const envPath = path.join(rootDir, '.env');
+  if (!fs.existsSync(envPath)) return;
+  for (const rawLine of fs.readFileSync(envPath, 'utf-8').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (!process.env[key] && val) {
+      process.env[key] = val;
+    }
+  }
+}
+loadLocalEnv();
+
 export function fileToDataUrl(filePath) {
   const ext = path.extname(filePath).toLowerCase();
   const mime =
