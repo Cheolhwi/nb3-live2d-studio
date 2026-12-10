@@ -436,33 +436,41 @@ export class Live2DWebGLRenderer {
     const mouthX = Math.max(-1, Math.min(1, p.ParamMouthX));
     const cheekPuff = Math.max(0, Math.min(1, p.ParamCheekPuff));
 
+    const smoothstep = (e0: number, e1: number, x: number): number => {
+      const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+      return t * t * (3 - 2 * t);
+    };
+
     const closedFactorL = Math.max(
-      openL < 0.32 ? (0.32 - openL) / 0.32 : 0,
-      smileL > 0.76 && openL < 0.45 ? (smileL - 0.76) / 0.24 : 0
+      1 - smoothstep(0.06, 0.36, openL),
+      smoothstep(0.74, 0.98, smileL) * (1 - smoothstep(0.16, 0.48, openL))
     );
     const closedFactorR = Math.max(
-      openR < 0.32 ? (0.32 - openR) / 0.32 : 0,
-      smileR > 0.76 && openR < 0.45 ? (smileR - 0.76) / 0.24 : 0
+      1 - smoothstep(0.06, 0.36, openR),
+      smoothstep(0.74, 0.98, smileR) * (1 - smoothstep(0.16, 0.48, openR))
     );
 
-    if (id === 'eye_L_closed') opacity *= Math.min(1, closedFactorL);
-    if (id === 'eye_R_closed') opacity *= Math.min(1, closedFactorR);
+    const openVisL = smoothstep(0.04, 0.30, openL) * (1 - smoothstep(0.78, 0.98, smileL) * (1 - smoothstep(0.16, 0.46, openL)));
+    const openVisR = smoothstep(0.04, 0.30, openR) * (1 - smoothstep(0.78, 0.98, smileR) * (1 - smoothstep(0.16, 0.46, openR)));
+
+    if (id === 'eye_L_closed') opacity *= closedFactorL;
+    if (id === 'eye_R_closed') opacity *= closedFactorR;
     if (
       id === 'eye_L_sclera' || id === 'eye_L_iris' ||
       id === 'eye_L_highlight_main' || id === 'eye_L_highlight_sub' ||
       id === 'eye_L_lashes_upper' || id === 'eye_L_lashes_lower'
     ) {
-      opacity *= Math.max(0, 1 - closedFactorL * 1.15);
+      opacity *= openVisL;
     }
     if (
       id === 'eye_R_sclera' || id === 'eye_R_iris' ||
       id === 'eye_R_highlight_main' || id === 'eye_R_highlight_sub' ||
       id === 'eye_R_lashes_upper' || id === 'eye_R_lashes_lower'
     ) {
-      opacity *= Math.max(0, 1 - closedFactorR * 1.15);
+      opacity *= openVisR;
     }
-    if (id === 'eye_L_starry') opacity *= starry * Math.max(0, 1 - closedFactorL * 1.2);
-    if (id === 'eye_R_starry') opacity *= starry * Math.max(0, 1 - closedFactorR * 1.2);
+    if (id === 'eye_L_starry') opacity *= starry * openVisL;
+    if (id === 'eye_R_starry') opacity *= starry * openVisR;
 
     const poutBlend = Math.max(
       0,
@@ -759,17 +767,24 @@ export class Live2DWebGLRenderer {
         const open = isLeft ? openL : openR;
         const smile = isLeft ? smileL : smileR;
         const eyeCx = b.x + b.w * 0.5;
+        const scleraMeta = this.partMap.get(isLeft ? 'eye_L_sclera' : 'eye_R_sclera')?.meta;
+        const closedMeta = this.partMap.get(isLeft ? 'eye_L_closed' : 'eye_R_closed')?.meta;
+        const eyeH = scleraMeta ? scleraMeta.bounds.h : 40;
+        const upperCy = b.y + b.h * 0.5;
+        const closedCy = closedMeta ? closedMeta.bounds.y + closedMeta.bounds.h * 0.5 : upperCy + eyeH * 0.16;
+        // Scale drop distance proportionally to actual eye height & closed-lash alignment so zero jump/slide on open!
+        const targetDrop = Math.max(eyeH * 0.14, Math.min(eyeH * 0.28, (closedCy - upperCy) + eyeH * 0.10));
         const closeAmt = Math.max(0, 1 - open);
         const wideAmt = Math.max(0, open - 1);
-        const dropCurve = evalBezierPath1D(u, 0.55, 1.12, 1.12, 0.55);
-        y += closeAmt * 15.0 * dropCurve - wideAmt * 4.2 * dropCurve;
+        const dropCurve = evalBezierPath1D(u, 0.55, 1.08, 1.08, 0.55);
+        y += closeAmt * targetDrop * dropCurve - wideAmt * (eyeH * 0.09) * dropCurve;
         if (smile > 0.01) {
           const smileArc = evalBezierPath1D(u, 0.15, -0.45, -0.45, 0.15);
-          y += smile * 3.0 * smileArc;
+          y += smile * (eyeH * 0.065) * smileArc;
         }
         const wingWeight = isLeft ? Math.pow(u, 2.2) : Math.pow(1 - u, 2.2);
-        y += p.ParamLashWiggle * 2.8 * wingWeight;
-        x += p.ParamLashWiggle * 1.0 * wingWeight * (isLeft ? 1 : -1);
+        y += p.ParamLashWiggle * 2.4 * wingWeight;
+        x += p.ParamLashWiggle * 0.9 * wingWeight * (isLeft ? 1 : -1);
         const sideSign = isLeft ? 1 : -1;
         x = eyeCx + (x - eyeCx) * (1 - Math.max(0, -ax * sideSign) * 0.10);
         [x, y] = applyHeadTransform(x, y, 0.73, 0.69, 0.05);
@@ -777,17 +792,24 @@ export class Live2DWebGLRenderer {
         const isLeft = id === 'eye_L_lashes_lower';
         const smile = isLeft ? smileL : smileR;
         const eyeCx = b.x + b.w * 0.5;
+        const scleraMeta = this.partMap.get(isLeft ? 'eye_L_sclera' : 'eye_R_sclera')?.meta;
+        const eyeH = scleraMeta ? scleraMeta.bounds.h : 40;
         const arch = evalBezierPath1D(u, 0.1, 1.0, 1.0, 0.1);
-        y -= smile * 4.0 * arch;
+        y -= smile * (eyeH * 0.09) * arch;
         const sideSign = isLeft ? 1 : -1;
         x = eyeCx + (x - eyeCx) * (1 - Math.max(0, -ax * sideSign) * 0.10);
         [x, y] = applyHeadTransform(x, y, 0.72, 0.68, 0.05);
       } else if (id === 'eye_L_closed' || id === 'eye_R_closed') {
         const isLeft = id === 'eye_L_closed';
+        const open = isLeft ? openL : openR;
         const smile = isLeft ? smileL : smileR;
         const eyeCx = b.x + b.w * 0.5;
-        const arch = evalBezierPath1D(u, 0.1, 1.1, 1.1, 0.1);
-        y += (0.55 - smile) * 5.2 * arch;
+        const scleraMeta = this.partMap.get(isLeft ? 'eye_L_sclera' : 'eye_R_sclera')?.meta;
+        const eyeH = scleraMeta ? scleraMeta.bounds.h : 40;
+        const arch = evalBezierPath1D(u, 0.1, 1.05, 1.05, 0.1);
+        // Subtle vertical follow as eye starts opening so closed arc seamlessly hands off to upper lash
+        const liftOnOpen = -Math.min(0.36, open) * (eyeH * 0.16);
+        y += (0.5 - smile) * (eyeH * 0.08) * arch + liftOnOpen;
         const sideSign = isLeft ? 1 : -1;
         x = eyeCx + (x - eyeCx) * (1 - Math.max(0, -ax * sideSign) * 0.10);
         [x, y] = applyHeadTransform(x, y, 0.73, 0.69, 0.05);

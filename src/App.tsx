@@ -254,12 +254,28 @@ export default function App() {
     }
   }, [partStates, soloPartId, manifest]);
 
+  // Global window pointer tracking so moving mouse to click expression buttons never snaps head back to center!
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
+      const nx = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+      const ny = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+      pointerNormRef.current = {
+        x: Math.max(-1, Math.min(1, nx)),
+        y: Math.max(-1, Math.min(1, ny)),
+      };
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    return () => window.removeEventListener('pointermove', onPointerMove);
+  }, []);
+
   // Main 60fps animation & WebGL2 render loop
   useEffect(() => {
     let rafId = 0;
     let lastTime = performance.now();
     let frameCount = 0;
     let fpsAccum = 0;
+    const cursorSmooth = { x: 0, y: 0 };
 
     const tick = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
@@ -273,50 +289,51 @@ export default function App() {
         fpsAccum = 0;
       }
 
-      const cur = { ...paramsRef.current };
-      const t = now / 1000;
-
+      // True frame-rate-independent exponential expression smoothing (matches langcore-live2d-studio)
       if (targetExprRef.current) {
-        let done = true;
+        const alpha = 1 - Math.exp(-12 * dt);
+        let maxDiff = 0;
         for (const [k, v] of Object.entries(targetExprRef.current)) {
           const key = k as ParamId;
-          const diff = (v as number) - cur[key];
-          if (Math.abs(diff) > 0.004) {
-            cur[key] += diff * Math.min(1, dt * 11);
-            done = false;
-          } else {
-            cur[key] = v as number;
-          }
+          const curVal = paramsRef.current[key];
+          const nextVal = curVal + ((v as number) - curVal) * alpha;
+          paramsRef.current[key] = nextVal;
+          maxDiff = Math.max(maxDiff, Math.abs((v as number) - nextVal));
         }
-        if (done) targetExprRef.current = null;
-        paramsRef.current = cur;
+        if (maxDiff < 0.003) {
+          for (const [k, v] of Object.entries(targetExprRef.current)) {
+            paramsRef.current[k as ParamId] = v as number;
+          }
+          targetExprRef.current = null;
+        }
       }
 
+      const working: ParamValues = { ...paramsRef.current };
+      const t = now / 1000;
+
       if (modeRef.current === 'cursor') {
-        const px = pointerNormRef.current.x;
-        const py = pointerNormRef.current.y;
-        const lerp = Math.min(1, dt * 8.5);
-        cur.ParamAngleX += (px * 22 - cur.ParamAngleX) * lerp;
-        cur.ParamAngleY += (-py * 16 - cur.ParamAngleY) * lerp;
-        cur.ParamAngleZ += (-px * 8 - cur.ParamAngleZ) * lerp;
-        cur.ParamBodyAngleX += (px * 9 - cur.ParamBodyAngleX) * lerp;
-        cur.ParamBodyAngleZ += (-px * 4.5 - cur.ParamBodyAngleZ) * lerp;
-        cur.ParamEyeBallX += (px * 0.9 - cur.ParamEyeBallX) * Math.min(1, dt * 14);
-        cur.ParamEyeBallY += (-py * 0.75 - cur.ParamEyeBallY) * Math.min(1, dt * 14);
-        paramsRef.current = cur;
+        const cAlpha = 1 - Math.exp(-8.5 * dt);
+        cursorSmooth.x += (pointerNormRef.current.x - cursorSmooth.x) * cAlpha;
+        cursorSmooth.y += (pointerNormRef.current.y - cursorSmooth.y) * cAlpha;
+        working.ParamAngleX = cursorSmooth.x * 22;
+        working.ParamAngleY = -cursorSmooth.y * 16;
+        working.ParamAngleZ = -cursorSmooth.x * 7.5;
+        working.ParamBodyAngleX = cursorSmooth.x * 9;
+        working.ParamBodyAngleZ = -cursorSmooth.x * 4.5;
+        working.ParamEyeBallX = cursorSmooth.x * 0.88;
+        working.ParamEyeBallY = -cursorSmooth.y * 0.72;
       } else if (modeRef.current === 'demo') {
-        cur.ParamAngleX = Math.sin(t * 0.85) * 16 + Math.sin(t * 0.37) * 5;
-        cur.ParamAngleY = Math.sin(t * 0.62 + 0.5) * 10;
-        cur.ParamAngleZ = Math.sin(t * 0.72 + 1.1) * 9;
-        cur.ParamBodyAngleX = Math.sin(t * 0.85 - 0.35) * 8;
-        cur.ParamBodyAngleZ = Math.sin(t * 0.72 + 0.7) * 5;
-        cur.ParamEyeBallX = Math.sin(t * 1.15) * 0.65;
-        cur.ParamEyeBallY = Math.sin(t * 0.82) * 0.35;
-        paramsRef.current = cur;
+        working.ParamAngleX = Math.sin(t * 0.85) * 16 + Math.sin(t * 0.37) * 5;
+        working.ParamAngleY = Math.sin(t * 0.62 + 0.5) * 10;
+        working.ParamAngleZ = Math.sin(t * 0.72 + 1.1) * 9;
+        working.ParamBodyAngleX = Math.sin(t * 0.85 - 0.35) * 8;
+        working.ParamBodyAngleZ = Math.sin(t * 0.72 + 0.7) * 5;
+        working.ParamEyeBallX = Math.sin(t * 1.15) * 0.65;
+        working.ParamEyeBallY = Math.sin(t * 0.82) * 0.35;
       }
 
       const allowAutoBlink = modeRef.current !== 'manual';
-      const solved = physicsRef.current.update(dt, cur, physicsConfigRef.current, allowAutoBlink);
+      const solved = physicsRef.current.update(dt, working, physicsConfigRef.current, allowAutoBlink);
       liveParamsRef.current = solved;
 
       rendererRef.current?.render(solved, renderOptionsRef.current);
@@ -658,20 +675,15 @@ export default function App() {
             ref={canvasRef}
             className="w-full h-full block cursor-grab active:cursor-grabbing"
             onMouseMove={(e) => {
+              if (!dragRef.current.active) return;
               const rect = e.currentTarget.getBoundingClientRect();
-              pointerNormRef.current = {
-                x: ((e.clientX - rect.left) / rect.width) * 2 - 1,
-                y: ((e.clientY - rect.top) / rect.height) * 2 - 1,
-              };
-              if (dragRef.current.active) {
-                const dx = ((e.clientX - dragRef.current.startX) / rect.width) * 2;
-                const dy = -((e.clientY - dragRef.current.startY) / rect.height) * 2;
-                setRenderOptions((o) => ({
-                  ...o,
-                  panX: dragRef.current.panX + dx,
-                  panY: dragRef.current.panY + dy,
-                }));
-              }
+              const dx = ((e.clientX - dragRef.current.startX) / rect.width) * 2;
+              const dy = -((e.clientY - dragRef.current.startY) / rect.height) * 2;
+              setRenderOptions((o) => ({
+                ...o,
+                panX: dragRef.current.panX + dx,
+                panY: dragRef.current.panY + dy,
+              }));
             }}
             onMouseDown={(e) => {
               dragRef.current = {
@@ -687,7 +699,6 @@ export default function App() {
             }}
             onMouseLeave={() => {
               dragRef.current.active = false;
-              pointerNormRef.current = { x: 0, y: 0 };
             }}
             onDoubleClick={() => {
               setRenderOptions((o) => ({ ...o, zoom: 0.94, panX: 0, panY: 0, explode: 0 }));
