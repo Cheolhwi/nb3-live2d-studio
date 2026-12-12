@@ -152,6 +152,110 @@ export function findNearestKeyformEntry(
   return entries[flat] ?? entries[0];
 }
 
+export interface Binding2DMeta {
+  paramX: ParamId;
+  paramY: ParamId;
+  keysX: number[];
+  keysY: number[];
+}
+
+function collectParamTicksFromBindings(
+  bindings: readonly { paramIds: readonly ParamId[]; keyValues: readonly (readonly number[])[] }[],
+  paramId: ParamId,
+  out: number[]
+): void {
+  for (let b = 0; b < bindings.length; b++) {
+    const binding = bindings[b];
+    const axisCount = Math.min(binding.paramIds.length, binding.keyValues.length);
+    for (let axis = 0; axis < axisCount; axis++) {
+      if (binding.paramIds[axis] !== paramId) continue;
+      const ticks = binding.keyValues[axis];
+      if (!ticks) continue;
+      for (let t = 0; t < ticks.length; t++) {
+        const v = ticks[t];
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          out.push(Object.is(v, -0) ? 0 : v);
+        }
+      }
+    }
+  }
+}
+
+function sortAndDedupeTicks(raw: number[], eps = 1e-6): number[] {
+  if (raw.length === 0) return [];
+  raw.sort((a, b) => a - b);
+  const out: number[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const v = Object.is(raw[i], -0) ? 0 : raw[i];
+    if (out.length === 0 || Math.abs(v - out[out.length - 1]) > eps) {
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+/**
+ * Collects all unique sorted numeric keyform ticks (`keyValues[axis]`) for `paramId`
+ * from the selected deformer or ArtMesh (when `selectedId` matches one that binds `paramId`),
+ * falling back to all deformers and ArtMeshes in the tree when `selectedId` is omitted or
+ * has no binding on `paramId`.
+ */
+export function getParamKeyformMarkers(
+  tree: DeformerTree | null,
+  paramId: ParamId,
+  selectedId?: string | null
+): number[] {
+  if (!tree) return [];
+
+  if (selectedId) {
+    const selectedTicks: number[] = [];
+    const deformer = tree.deformers.find((d) => d.id === selectedId);
+    if (deformer) {
+      collectParamTicksFromBindings(deformer.bindings, paramId, selectedTicks);
+    }
+    const artMesh = tree.artMeshes.find((m) => m.partId === selectedId);
+    if (artMesh) {
+      collectParamTicksFromBindings(artMesh.bindings, paramId, selectedTicks);
+    }
+    if (selectedTicks.length > 0) {
+      return sortAndDedupeTicks(selectedTicks);
+    }
+  }
+
+  const allTicks: number[] = [];
+  for (let i = 0; i < tree.deformers.length; i++) {
+    collectParamTicksFromBindings(tree.deformers[i].bindings, paramId, allTicks);
+  }
+  for (let i = 0; i < tree.artMeshes.length; i++) {
+    collectParamTicksFromBindings(tree.artMeshes[i].bindings, paramId, allTicks);
+  }
+  return sortAndDedupeTicks(allTicks);
+}
+
+/**
+ * Extracts 2D grid binding metadata iff the binding binds exactly 2 parameters with at least
+ * 2 key ticks on each axis; otherwise returns `null`.
+ */
+export function get2DBindingMeta(binding: {
+  paramIds: readonly ParamId[];
+  keyValues: readonly (readonly number[])[];
+}): Binding2DMeta | null {
+  if (
+    binding.paramIds.length !== 2 ||
+    binding.keyValues.length !== 2 ||
+    binding.keyValues[0].length < 2 ||
+    binding.keyValues[1].length < 2
+  ) {
+    return null;
+  }
+  return {
+    paramX: binding.paramIds[0],
+    paramY: binding.paramIds[1],
+    keysX: [...binding.keyValues[0]],
+    keysY: [...binding.keyValues[1]],
+  };
+}
+
 export function cloneDeformerTree(tree: DeformerTree): DeformerTree {
   if (typeof structuredClone === 'function') {
     return structuredClone(tree);

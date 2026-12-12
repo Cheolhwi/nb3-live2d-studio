@@ -6,6 +6,7 @@ interface SwissSliderProps {
   max: number;
   step?: number;
   disabled?: boolean;
+  markers?: number[];
   onChange: (value: number) => void;
   onDoubleClick?: () => void;
   onDragStart?: () => void;
@@ -22,6 +23,7 @@ export function SwissSlider({
   max,
   step = 0.01,
   disabled = false,
+  markers,
   onChange,
   onDoubleClick,
   onDragStart,
@@ -44,11 +46,17 @@ export function SwissSlider({
     [min, max, step, onChange]
   );
 
-  const pct = Math.max(0, Math.min(100, ((value - min) / Math.max(1e-6, max - min)) * 100));
+  const span = Math.max(1e-6, max - min);
+  const pct = Math.max(0, Math.min(100, ((value - min) / span) * 100));
   const isBipolar = min < 0 && max > 0;
   const zeroPct = isBipolar ? ((0 - min) / (max - min)) * 100 : 0;
   const fillLeft = isBipolar ? Math.min(zeroPct, pct) : 0;
   const fillWidth = isBipolar ? Math.abs(pct - zeroPct) : pct;
+  const markerTol = Math.max(step * 1.5, (max - min) * 0.015);
+  const visibleMarkers =
+    markers && markers.length > 0
+      ? markers.filter((m) => Number.isFinite(m) && m >= min - 1e-6 && m <= max + 1e-6)
+      : [];
 
   return (
     <div
@@ -118,9 +126,38 @@ export function SwissSlider({
         />
       </div>
 
+      {/* Keyform diamond tick markers */}
+      {visibleMarkers.map((m, idx) => {
+        const mPct = Math.max(0, Math.min(100, ((m - min) / span) * 100));
+        const isMatched = Math.abs(value - m) <= markerTol;
+        return (
+          <button
+            key={`${m}-${idx}`}
+            type="button"
+            tabIndex={-1}
+            disabled={disabled}
+            title={`关键点 ${m}`}
+            aria-label={`吸附到关键点 ${m}`}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              if (disabled) return;
+              onDragStart?.();
+              onChange(Math.max(min, Math.min(max, m)));
+              onDragEnd?.();
+            }}
+            style={{ left: `${mPct}%` }}
+            className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 z-10 w-1.5 h-1.5 rotate-45 p-0 transition-transform ${
+              isMatched
+                ? 'bg-[#000000] border border-[#000000]'
+                : 'bg-paper border border-[var(--ink)]'
+            } ${disabled ? 'cursor-default' : 'cursor-pointer hover:scale-125'}`}
+          />
+        );
+      })}
+
       {/* Crisp 12x12px solid black square thumb */}
       <div
-        className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3 h-3 bg-[#000000] transition-transform duration-150 group-hover:scale-110"
+        className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 z-20 w-3 h-3 bg-[#000000] transition-transform duration-150 group-hover:scale-110"
         style={{ left: `${pct}%` }}
       />
     </div>

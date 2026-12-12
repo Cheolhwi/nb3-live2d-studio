@@ -17,8 +17,9 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
-import { loadLocalEnv } from '../scripts/nb3_client.mjs';
-import { runAutoDecompose } from '../scripts/auto_decompose.mjs';
+import { callNb3, loadLocalEnv } from '../scripts/nb3_client.mjs';
+import { buildMasterPrompt, runAutoDecompose } from '../scripts/auto_decompose.mjs';
+import { deleteHandSwapPart, generateHandSwapPart } from '../scripts/generate_hand_swap.mjs';
 import { createKimodoBridge } from './kimodoBridge.mjs';
 
 loadLocalEnv();
@@ -125,7 +126,7 @@ function listAvailableModels() {
     list.push({
       id: 'default',
       name: m.modelName || 'Mint Kemono (Demo)',
-      rigUrl: './model/rig.json',
+      rigUrl: '/api/models/default/files/rig.json',
       partCount: m.parts?.length ?? 0,
       zipUrl: '/api/models/default/zip',
       isBuiltIn: true,
@@ -141,7 +142,7 @@ function listAvailableModels() {
           list.push({
             id: dirName,
             name: m.modelName || dirName,
-            rigUrl: isBuiltIn ? `./models/${dirName}/rig.json` : `/api/models/${dirName}/files/rig.json`,
+            rigUrl: `/api/models/${encodeURIComponent(dirName)}/files/rig.json`,
             partCount: m.parts?.length ?? 0,
             zipUrl: `/api/models/${dirName}/zip`,
             isBuiltIn,
@@ -235,11 +236,80 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Fast Stage-1 preview: frontalize & normalize onto #FF00FF with strict art-style lock
+  // so users can visually inspect & approve style fidelity before running the 17-layer decompose.
+  if (req.method === 'POST' && url.pathname === '/api/frontalize-preview') {
+    try {
+      const raw = await readBody(req);
+      const body = JSON.parse(raw);
+      const { imageDataUrl, apiKey, apiUrl, alreadyFront = false, styleNote = '' } = body;
+
+      const resolvedKey = (apiKey || process.env.NB3_API_KEY || '').trim().replace(/^Bearer\s+/i, '');
+      if (!resolvedKey) {
+        return sendJson(res, 400, { error: '请填写 Nano Banana 3 API Key（或配置 NB3_API_KEY 环境变量）。' });
+      }
+      if (!/^[\x21-\x7E]+$/.test(resolvedKey)) {
+        return sendJson(res, 400, {
+          error: 'API Key 格式无效：包含中文或非 ASCII 字符。',
+        });
+      }
+      if (!imageDataUrl || typeof imageDataUrl !== 'string' || !imageDataUrl.includes('base64,')) {
+        return sendJson(res, 400, { error: '请上传有效的图片文件（PNG/JPG/WebP）。' });
+      }
+
+      const prevKey = process.env.NB3_API_KEY;
+      const prevUrl = process.env.NB3_API_URL;
+      const tmpId = `preview_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const mime = imageDataUrl.slice(5, imageDataUrl.indexOf(';'));
+      const ext = mime.includes('jpeg') || mime.includes('jpg') ? '.jpg' : mime.includes('webp') ? '.webp' : '.png';
+      const tmpInput = path.join(JOBS_TMP_DIR, `${tmpId}${ext}`);
+      fs.writeFileSync(tmpInput, Buffer.from(imageDataUrl.split('base64,')[1], 'base64'));
+
+      try {
+        process.env.NB3_API_KEY = resolvedKey;
+        if (apiUrl) process.env.NB3_API_URL = apiUrl;
+        const { buffer, contentType } = await callNb3({
+          mode: 'img2img',
+          imagePath: tmpInput,
+          prompt: buildMasterPrompt({ alreadyFront: Boolean(alreadyFront), styleNote }),
+          aspectRatio: '3:4',
+          imageSize: '2K',
+          retries: 3,
+        });
+        const outMime = contentType && contentType.includes('jpeg') ? 'image/jpeg' : 'image/png';
+        return sendJson(res, 200, {
+          ok: true,
+          masterFrontDataUrl: `data:${outMime};base64,${buffer.toString('base64')}`,
+        });
+      } finally {
+        try {
+          if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput);
+        } catch {
+          // ignore cleanup failure
+        }
+        if (prevKey === undefined) delete process.env.NB3_API_KEY;
+        else process.env.NB3_API_KEY = prevKey;
+        if (prevUrl === undefined) delete process.env.NB3_API_URL;
+        else process.env.NB3_API_URL = prevUrl;
+      }
+    } catch (err) {
+      return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
   if (req.method === 'POST' && url.pathname === '/api/decompose') {
     try {
       const raw = await readBody(req);
       const body = JSON.parse(raw);
-      const { imageDataUrl, apiKey, apiUrl, modelName = '自定义角色', alreadyFront = true } = body;
+      const {
+        imageDataUrl,
+        masterFrontDataUrl,
+        apiKey,
+        apiUrl,
+        modelName = '自定义角色',
+        alreadyFront = true,
+        styleNote = '',
+      } = body;
 
       const resolvedKey = (apiKey || process.env.NB3_API_KEY || '').trim().replace(/^Bearer\s+/i, '');
       if (!resolvedKey) {
@@ -265,6 +335,12 @@ const server = http.createServer(async (req, res) => {
       const b64 = imageDataUrl.split('base64,')[1];
       fs.writeFileSync(inputPath, Buffer.from(b64, 'base64'));
 
+      let preGeneratedMasterPath = '';
+      if (masterFrontDataUrl && typeof masterFrontDataUrl === 'string' && masterFrontDataUrl.includes('base64,')) {
+        preGeneratedMasterPath = path.join(jobDir, 'approved_master_front.png');
+        fs.writeFileSync(preGeneratedMasterPath, Buffer.from(masterFrontDataUrl.split('base64,')[1], 'base64'));
+      }
+
       const job = {
         id: jobId,
         status: 'running',
@@ -281,6 +357,8 @@ const server = http.createServer(async (req, res) => {
         apiUrl: apiUrl || process.env.NB3_API_URL,
         modelName,
         alreadyFront: Boolean(alreadyFront),
+        styleNote: typeof styleNote === 'string' ? styleNote : '',
+        preGeneratedMasterPath,
         concurrency: 1,
         srcPrefix: `./models/${jobId}/parts`,
         onProgress: (ev) => broadcast(job, ev),
@@ -344,6 +422,71 @@ const server = http.createServer(async (req, res) => {
     job.clients.add(res);
     req.on('close', () => job.clients.delete(res));
     return;
+  }
+
+  // AI Hand / Prop Swap generation via Nano Banana 3 (VTB-LIVE-2401 style toggleable hand overlays)
+  const handSwapPostMatch = url.pathname.match(/^\/api\/models\/([^/]+)\/hand-swap$/);
+  if (req.method === 'POST' && handSwapPostMatch) {
+    let id;
+    try {
+      id = decodeURIComponent(handSwapPostMatch[1]);
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid model id' });
+    }
+    if (id !== 'default' && !/^[a-zA-Z0-9_-]+$/.test(id)) {
+      return sendJson(res, 400, { error: 'Invalid model id' });
+    }
+    const baseDir = id === 'default' ? path.join(PUBLIC_DIR, 'model') : path.join(MODELS_DIR, id);
+    if (!fs.existsSync(path.join(baseDir, 'rig.json'))) {
+      return sendJson(res, 404, { error: 'Model rig.json not found' });
+    }
+    try {
+      const raw = await readBody(req);
+      const body = JSON.parse(raw);
+      const { prompt, label, side = 'both', apiKey, apiUrl } = body || {};
+      const resolvedKey = (apiKey || process.env.NB3_API_KEY || '').trim().replace(/^Bearer\s+/i, '');
+      if (!resolvedKey) {
+        return sendJson(res, 400, { error: '请先配置 NB3_API_KEY（或在前台自动拆件页填写 API Key）。' });
+      }
+      if (!/^[\x21-\x7E]+$/.test(resolvedKey)) {
+        return sendJson(res, 400, { error: 'NB3_API_KEY 格式无效（包含非 ASCII 字符）。' });
+      }
+      const result = await generateHandSwapPart({
+        modelDir: baseDir,
+        modelId: id,
+        prompt,
+        label,
+        side,
+        apiKey: resolvedKey,
+        apiUrl: apiUrl || process.env.NB3_API_URL,
+        tmpDir: path.join(JOBS_TMP_DIR, 'hand_swap'),
+      });
+      return sendJson(res, 200, { ok: true, id, ...result });
+    } catch (err) {
+      return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  const handSwapDeleteMatch = url.pathname.match(/^\/api\/models\/([^/]+)\/hand-swap\/([^/]+)$/);
+  if (req.method === 'DELETE' && handSwapDeleteMatch) {
+    let id;
+    let partId;
+    try {
+      id = decodeURIComponent(handSwapDeleteMatch[1]);
+      partId = decodeURIComponent(handSwapDeleteMatch[2]);
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid id' });
+    }
+    if ((id !== 'default' && !/^[a-zA-Z0-9_-]+$/.test(id)) || !/^hand_swap_[a-zA-Z0-9_-]+$/.test(partId)) {
+      return sendJson(res, 400, { error: 'Invalid model or hand-swap partId' });
+    }
+    const baseDir = id === 'default' ? path.join(PUBLIC_DIR, 'model') : path.join(MODELS_DIR, id);
+    try {
+      const result = deleteHandSwapPart({ modelDir: baseDir, partId });
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   // Persist updated deformerTree atomically to rig.json (with .bak backup)

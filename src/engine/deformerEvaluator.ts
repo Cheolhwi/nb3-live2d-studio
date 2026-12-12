@@ -4,6 +4,7 @@ import type {
   BoneOverrideMap,
   DeformerNode,
   DeformerTree,
+  GlueBinding,
   RotationDeformer,
   WarpDeformer,
 } from '../types/deformerTree';
@@ -1594,4 +1595,59 @@ export function worldDeltaToMeshLocalDelta(
   }
 
   return [dlx, dly];
+}
+
+/**
+ * Applies Cubism-style Glue vertex seam bindings in place across evaluated world-space
+ * ArtMesh vertex buffers so connected boundaries stay seamlessly welded.
+ *
+ * For each enabled glue with `intensity > 0`, each paired vertex `(vertexA, vertexB)`
+ * moves toward its weighted target `T = A * weightA + B * (1 - weightA)` by factor
+ * `k = clamp(intensity, 0, 1)`. At `k = 1`, both vertices land at exact `T` (0.00 px gap).
+ */
+export function applyGlueBindings(
+  worldPositionsByPart: Map<string, Float32Array>,
+  glues: readonly GlueBinding[] | undefined,
+  enabled = true
+): void {
+  if (!enabled || !glues || glues.length === 0) return;
+
+  for (let g = 0; g < glues.length; g++) {
+    const glue = glues[g];
+    if (glue.enabled === false) continue;
+    if (!Number.isFinite(glue.intensity) || glue.intensity <= 0) continue;
+
+    const posA = worldPositionsByPart.get(glue.partA);
+    const posB = worldPositionsByPart.get(glue.partB);
+    if (!posA || !posB) continue;
+
+    const k = clamp01(glue.intensity);
+    if (k <= 0) continue;
+
+    const pairs = glue.pairs;
+    for (let p = 0; p < pairs.length; p++) {
+      const pair = pairs[p];
+      const ia = pair.vertexA * 2;
+      const ib = pair.vertexB * 2;
+      if (ia < 0 || ib < 0 || ia + 1 >= posA.length || ib + 1 >= posB.length) {
+        continue;
+      }
+
+      const wA = Number.isFinite(pair.weightA) ? clamp01(pair.weightA) : 0.5;
+      const wB = 1 - wA;
+
+      const ax = posA[ia];
+      const ay = posA[ia + 1];
+      const bx = posB[ib];
+      const by = posB[ib + 1];
+
+      const tx = ax * wA + bx * wB;
+      const ty = ay * wA + by * wB;
+
+      posA[ia] = ax + (tx - ax) * k;
+      posA[ia + 1] = ay + (ty - ay) * k;
+      posB[ib] = bx + (tx - bx) * k;
+      posB[ib + 1] = by + (ty - by) * k;
+    }
+  }
 }

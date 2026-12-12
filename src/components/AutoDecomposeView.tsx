@@ -63,6 +63,9 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
   const [modelName, setModelName] = useState<string>('');
   const [apiKey, setApiKey] = useState<string>(() => sessionStorage.getItem('nb3_api_key') || '');
   const [alreadyFront, setAlreadyFront] = useState<boolean>(true);
+  const [styleNote, setStyleNote] = useState<string>('');
+  const [previewingFront, setPreviewingFront] = useState<boolean>(false);
+  const [masterFrontPreview, setMasterFrontPreview] = useState<string>('');
 
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<{ completed: number; total: number }>({
@@ -80,6 +83,7 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
       if (typeof reader.result === 'string') {
         const dataUrl = reader.result;
         setPreviewUrl(dataUrl);
+        setMasterFrontPreview('');
         const base = file.name.replace(/\.[^.]+$/, '');
         if (base && !modelName) setModelName(base);
 
@@ -91,6 +95,43 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
       }
     };
     reader.readAsDataURL(file);
+  };
+
+  const handlePreviewFront = async () => {
+    if (!previewUrl) {
+      setError('请先上传一张角色立绘图片。');
+      return;
+    }
+    if (!hasServerKey && !apiKey.trim()) {
+      setError('请填写 Nano Banana 3 API Key（或启动服务端时配置 NB3_API_KEY 环境变量）。');
+      return;
+    }
+    if (apiKey.trim()) {
+      sessionStorage.setItem('nb3_api_key', apiKey.trim());
+    }
+    setPreviewingFront(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/frontalize-preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageDataUrl: previewUrl,
+          apiKey: apiKey.trim() || undefined,
+          alreadyFront,
+          styleNote: styleNote.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (typeof data.masterFrontDataUrl === 'string') {
+        setMasterFrontPreview(data.masterFrontDataUrl);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreviewingFront(false);
+    }
   };
 
   const handleStart = async () => {
@@ -109,8 +150,12 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
     setRunning(true);
     setError(null);
     setDoneResult(null);
-    setLayerStatuses({ master_front: 'running' });
-    setLogs(['已提交任务，正在调用 Nano Banana 3...']);
+    setLayerStatuses({ master_front: masterFrontPreview ? 'done' : 'running' });
+    setLogs([
+      masterFrontPreview
+        ? '已采用预览确认的正面基准图，正在直接进入 17 组部件拆层...'
+        : '已提交任务，正在以严格原画风锁定模式调用 Nano Banana 3...',
+    ]);
     setProgress({ completed: 0, total: LAYER_ITEMS.length });
 
     try {
@@ -119,9 +164,11 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           imageDataUrl: previewUrl,
+          masterFrontDataUrl: masterFrontPreview || undefined,
           apiKey: apiKey.trim() || undefined,
           modelName: modelName.trim() || '自定义角色',
           alreadyFront,
+          styleNote: styleNote.trim(),
         }),
       });
       const data = await res.json();
@@ -339,8 +386,11 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
                 <div className="grid grid-cols-2 border border-[var(--line)]">
                   <button
                     type="button"
-                    disabled={running}
-                    onClick={() => setAlreadyFront(true)}
+                    disabled={running || previewingFront}
+                    onClick={() => {
+                      setAlreadyFront(true);
+                      setMasterFrontPreview('');
+                    }}
                     className={`p-3 text-left cursor-pointer transition-colors ${
                       alreadyFront
                         ? 'bg-[var(--ink)] text-white'
@@ -348,12 +398,15 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
                     }`}
                   >
                     <div className="text-[12px] font-medium">已是正面站姿</div>
-                    <div className="text-[10px] opacity-75 mt-0.5">保留原姿，仅做纯品红背景归一化</div>
+                    <div className="text-[10px] opacity-75 mt-0.5">保留原姿原画风，仅做纯品红背景归一化</div>
                   </button>
                   <button
                     type="button"
-                    disabled={running}
-                    onClick={() => setAlreadyFront(false)}
+                    disabled={running || previewingFront}
+                    onClick={() => {
+                      setAlreadyFront(false);
+                      setMasterFrontPreview('');
+                    }}
                     className={`p-3 text-left border-l border-[var(--line)] cursor-pointer transition-colors ${
                       !alreadyFront
                         ? 'bg-[var(--ink)] text-white'
@@ -361,10 +414,63 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
                     }`}
                   >
                     <div className="text-[12px] font-medium">动态/斜视角立绘</div>
-                    <div className="text-[10px] opacity-75 mt-0.5">先自动规范化为对称正面 A-pose</div>
+                    <div className="text-[10px] opacity-75 mt-0.5">严格锁定原画风与笔触，转正为对称 A-pose</div>
                   </button>
                 </div>
               </div>
+
+              <div>
+                <label className="block text-[12px] font-medium text-[var(--ink)] mb-1.5">
+                  画风保持补充
+                  <span className="ml-2 text-[11px] font-normal text-[var(--grey)]">
+                    （可选 · 已内置锁定原笔触/线色/上色质感）
+                  </span>
+                </label>
+                <input
+                  type="text"
+                  value={styleNote}
+                  disabled={running || previewingFront}
+                  placeholder="例如：保留厚涂笔触与油画颗粒 / 保持棕色细线稿与淡彩水彩质感"
+                  onChange={(e) => setStyleNote(e.target.value)}
+                  className="w-full h-9 px-3 bg-[var(--soft)] border border-[var(--line)] focus:border-[var(--ink)] focus:bg-paper focus:outline-none text-[12px]"
+                />
+              </div>
+
+              {masterFrontPreview && (
+                <div className="p-3 border border-[var(--ink)] bg-[var(--soft)] space-y-2.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-[var(--ink)]">正面化预览（已锁定原画风 · 确认后再拆件）</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={running || previewingFront}
+                        onClick={handlePreviewFront}
+                        className="text-[11px] text-[var(--ink)] underline hover:opacity-70 disabled:opacity-40 cursor-pointer"
+                      >
+                        {previewingFront ? '重新生成中...' : '重新抽一次'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={running || previewingFront}
+                        onClick={() => setMasterFrontPreview('')}
+                        className="text-[11px] text-[var(--grey)] hover:text-[var(--ink)] cursor-pointer"
+                      >
+                        清除
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="border border-[var(--line)] bg-paper p-1.5">
+                      <div className="text-[10px] text-[var(--grey)] mb-1">原图参考</div>
+                      <img src={previewUrl} alt="Original" className="w-full aspect-[3/4] object-contain bg-[var(--soft)]" />
+                    </div>
+                    <div className="border border-[var(--line)] bg-paper p-1.5">
+                      <div className="text-[10px] text-[var(--ink)] font-medium mb-1">正面化 A-pose（#FF00FF 抠像底）</div>
+                      <img src={masterFrontPreview} alt="Frontalized preview" className="w-full aspect-[3/4] object-contain bg-[#ff00ff]" />
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {error && (
                 <div className="p-3 border border-[var(--ink)] bg-[var(--soft)] text-[12px] text-[var(--ink)]">
@@ -396,17 +502,29 @@ export function AutoDecomposeView({ serverOnline, hasServerKey, onCompleted, onB
               )}
             </div>
 
-            <div className="pt-4 border-t border-[var(--line)] flex items-center justify-between gap-3">
+            <div className="pt-4 border-t border-[var(--line)] flex flex-wrap items-center justify-between gap-3">
               <span className="text-[11px] text-[var(--grey)]">
                 预计耗时约 5–6 分钟（串行节流 ≤ 4 req/min，内置 429 自动退避与断点续传）
               </span>
-              <button
-                onClick={handleStart}
-                disabled={running || !previewUrl || !serverOnline}
-                className="h-9 px-5 bg-[var(--ink)] text-white text-[13px] font-medium hover:opacity-85 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer shrink-0 transition-opacity"
-              >
-                {running ? `拆件中 (${pct}%)` : '开始自动拆件 →'}
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {!alreadyFront && (
+                  <button
+                    type="button"
+                    onClick={handlePreviewFront}
+                    disabled={running || previewingFront || !previewUrl || !serverOnline}
+                    className="h-9 px-3.5 border border-[var(--ink)] bg-paper text-[var(--ink)] text-[12px] font-medium hover:bg-[var(--soft)] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                  >
+                    {previewingFront ? '正面化生成中...' : masterFrontPreview ? '重抽正面图' : '先预览正面化'}
+                  </button>
+                )}
+                <button
+                  onClick={handleStart}
+                  disabled={running || previewingFront || !previewUrl || !serverOnline}
+                  className="h-9 px-5 bg-[var(--ink)] text-white text-[13px] font-medium hover:opacity-85 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-opacity"
+                >
+                  {running ? `拆件中 (${pct}%)` : masterFrontPreview ? '采用此正面图并拆件 →' : '开始自动拆件 →'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -19,18 +19,35 @@ import { bakeDeformerTreeToRigJson } from './compile_deformer_tree.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 
-const MASTER_FROM_FRONT_PROMPT =
-  'LIVE2D MASTER NORMALIZATION: Keep this EXACT anime character from the input image with 100% identical character design, hairstyle, hair color, eye color, face, outfit, accessories, proportions, and front-facing standing pose (arms slightly separated from torso in a clean symmetrical A-pose, head upright looking straight forward with neutral gentle smile, knee-up 3/4 VTuber framing centered in a 3:4 canvas). ' +
-  'Replace the ENTIRE background with a 100% solid uniform pure neon magenta (#FF00FF) flat background ONLY — NO gradients, NO shadows, NO sparkles, NO patterns, NO text, NO watermarks. Clean crisp anime cel-shading lineart.';
+const STYLE_LOCK_CLAUSE =
+  'STRICT ORIGINAL ART-STYLE & RENDERING LOCK: Treat this as painted by the EXACT SAME original illustrator using the EXACT SAME brush, pen, canvas texture, and color palette as the input image. ' +
+  'Preserve 100% faithfully: (1) exact lineart thickness, stroke taper, sketchiness, and line color (keep colored/tinted/soft/painterly/lineless edges exactly as in the input — NEVER convert into generic uniform black outlines), ' +
+  '(2) exact shading & coloring technique (whether thick-paint/impasto, watercolor, soft airbrush, semi-realistic, sketchy, textured, or cel-shaded — NEVER restyle into generic flat anime cel-shading), ' +
+  '(3) exact color palette, saturation, value contrast, highlight brushwork, and lighting mood, ' +
+  '(4) exact head-to-body ratio, facial bone structure, chin/cheek shape, eye shape, iris painting style, and eyebrow/mouth rendering. ' +
+  'DO NOT beautify, smooth away brush texture, modernize, or alter the character into a generic VTuber house style.';
 
-const MASTER_FROM_ANY_POSE_PROMPT =
-  'Create a canonical Live2D VTuber model reference sheet (knee-up 3/4 body shot, strictly symmetrical front-facing standing A-pose, centered in a 3:4 canvas) of this EXACT anime character from the input image. ' +
-  'Preserve 100% of her/his design, hairstyle, hair color, eye color, outfit, accessories, ears, tail, and props faithfully. ' +
-  'POSE: head completely upright with zero tilt, wide open eyes looking straight forward, gentle closed smile, BOTH arms symmetrically lowered outward at a 25-degree angle away from the torso so sleeves and hands do NOT overlap the jacket/hips. ' +
+export const MASTER_FROM_FRONT_PROMPT =
+  'LIVE2D MINIMAL-EDIT BACKGROUND NORMALIZATION: Keep this EXACT character illustration from the input image virtually pixel-faithful — identical face, identical brushwork, identical lineart, identical shading, identical colors, identical outfit, accessories, proportions, and front-facing standing pose (arms slightly separated from torso in a clean A-pose, knee-up 3/4 framing centered in a 3:4 canvas). ' +
+  STYLE_LOCK_CLAUSE + ' ' +
+  'ONLY replace the ENTIRE background with a 100% solid uniform pure neon magenta (#FF00FF) flat background — NO gradients, NO cast floor shadows, NO sparkles, NO patterns, NO text, NO watermarks.';
+
+export const MASTER_FROM_ANY_POSE_PROMPT =
+  'STRICT STYLE-LOCKED FRONTALIZATION (POSE RE-TARGETING ONLY — SAME ARTIST, SAME ARTWORK STYLE): Redraw ONLY the pose and camera angle of this EXACT character from the input image into a clean front-facing symmetrical standing A-pose (knee-up 3/4 framing, centered in a 3:4 canvas), as if the EXACT SAME original artist drew a front-facing version of this exact illustration. ' +
+  STYLE_LOCK_CLAUSE + ' ' +
+  'CHARACTER & DESIGN FIDELITY: Preserve 100% of every outfit seam, collar, lapel, sleeve fold, hair strand, hair gradient, eye color/pattern, accessory, animal ear, tail, and prop from the input without inventing, simplifying, or dropping details. ' +
+  'POSE ADJUSTMENT ONLY: Straighten the head upright with zero tilt looking straight forward, open eyes matching the original artist\'s eye shape looking straight ahead, relaxed neutral closed mouth matching the original artist\'s mouth style, and lower BOTH arms symmetrically outward at ~25 degrees away from the torso so sleeves and hands do NOT overlap the torso/jacket/hips. ' +
   'BACKGROUND: 100% solid uniform pure neon magenta (#FF00FF) flat background ONLY — NO gradients, NO shadows, NO sparkles, NO hearts, NO text, NO watermarks.';
 
+export function buildMasterPrompt({ alreadyFront = true, styleNote = '' } = {}) {
+  const base = alreadyFront ? MASTER_FROM_FRONT_PROMPT : MASTER_FROM_ANY_POSE_PROMPT;
+  const trimmed = typeof styleNote === 'string' ? styleNote.trim() : '';
+  if (!trimmed) return base;
+  return `${base} EXTRA ARTIST STYLE CONSTRAINTS FROM USER (MUST OBEY STRICTLY): ${trimmed}`;
+}
+
 export const ARMS_RAISED_PROMPT =
-  'LIVE2D POSE-SWAP PART ISOLATION (PIXEL-LOCKED SHOULDERS, ZERO TORSO PANELS): Keep the EXACT same 3:4 canvas framing, scale, character outfit, sleeve/cuff design, hand skin tone, anime cel-shading, and EXACT left & right shoulder socket pixel coordinates as the input reference image! Output ONLY BOTH isolated raised waving/cheering arms (sleeves, elbows, forearms, and hands ONLY) on a 100% solid uniform pure neon magenta (#FF00FF) flat background. POSE OF BOTH ARMS: Both upper arms lift outward slightly at ~40-45 degrees from the EXACT original shoulder sockets, elbows bend cleanly upward ~90 degrees so both forearms point vertically UPWARD beside the character\'s cheeks/ears (staying comfortably INSIDE the 3:4 canvas margins), and BOTH open waving hands have PALMS FACING FORWARD toward the viewer with relaxed open fingers and anatomically correct thumbs pointing inward toward the face. Sleeve fabrics, cuffs, pockets, and any hanging sleeve straps drape naturally DOWNWARD with gravity. End each upper sleeve with a smooth, closed, ROUNDED SHOULDER CAP extending ~30px inward at the shoulder socket ONLY so it tucks cleanly behind the torso/jacket during motion. CRITICAL: STRICTLY DO NOT draw any jacket front panels, lapels, collars, hoods, zippers, torso buttons, drawstrings, or chest/waist fabric — ONLY the two isolated raised sleeves and hands floating on 100% solid #FF00FF magenta!';
+  'LIVE2D POSE-SWAP PART ISOLATION (PIXEL-LOCKED SHOULDERS, STRICT ORIGINAL ART STYLE, ZERO TORSO PANELS): Keep the EXACT same 3:4 canvas framing, scale, character outfit, sleeve/cuff design, hand skin tone, EXACT original artist brushwork/lineart color/shading technique (NEVER restyle to generic cel-shading), and EXACT left & right shoulder socket pixel coordinates as the input reference image! Output ONLY BOTH isolated raised waving/cheering arms (sleeves, elbows, forearms, and hands ONLY) on a 100% solid uniform pure neon magenta (#FF00FF) flat background. POSE OF BOTH ARMS: Both upper arms lift outward slightly at ~40-45 degrees from the EXACT original shoulder sockets, elbows bend cleanly upward ~90 degrees so both forearms point vertically UPWARD beside the character\'s cheeks/ears (staying comfortably INSIDE the 3:4 canvas margins), and BOTH open waving hands have PALMS FACING FORWARD toward the viewer with relaxed open fingers and anatomically correct thumbs pointing inward toward the face. Sleeve fabrics, cuffs, pockets, and any hanging sleeve straps drape naturally DOWNWARD with gravity. End each upper sleeve with a smooth, closed, ROUNDED SHOULDER CAP extending ~30px inward at the shoulder socket ONLY so it tucks cleanly behind the torso/jacket during motion. CRITICAL: STRICTLY DO NOT draw any jacket front panels, lapels, collars, hoods, zippers, torso buttons, drawstrings, or chest/waist fabric — ONLY the two isolated raised sleeves and hands floating on 100% solid #FF00FF magenta!';
 
 export const UNIVERSAL_LAYERS = [
   {
@@ -53,7 +70,7 @@ export const UNIVERSAL_LAYERS = [
     optional: true,
     maxAreaRatio: 0.55,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED + FULL ARMPIT INPAINTING): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s outer jacket, hoodie, coat, cardigan, or vest torso panels (strictly excluding sleeves/arms) on a 100% solid uniform pure neon magenta (#FF00FF) background. Cleanly close and inpaint the outer shoulder seams, armholes, and armpit edges of the jacket torso so raising or lowering separate arm layers behind it NEVER exposes a gap. If the character does NOT wear an outer layer over their inner top, output a 100% solid pure #FF00FF magenta image. COMPLETELY ERASE sleeves/arms/hands, inner top, torso skin, pants/skirt, head, hair, bags, straps, and tail.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED + FULL ARMPIT INPAINTING + OPEN FRONT CUTOUT): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s visible FRONT outer jacket, hoodie, coat, cardigan, or vest torso panels (strictly excluding sleeves/arms) on a 100% solid uniform pure neon magenta (#FF00FF) background. Cleanly close and inpaint the outer shoulder seams, armholes, and armpit edges of the jacket torso so raising or lowering separate arm layers behind it NEVER exposes a gap. CRITICAL FOR OPEN-FRONT JACKETS/COATS/CARDIGANS: Keep the open front center chest gap 100% EMPTY solid #FF00FF magenta — STRICTLY DO NOT draw any inner back lining, rear interior fabric, or curved back hem spanning across the open chest opening (the inner shirt will render through that open gap)! Only keep visible front lapels, collars, buttons, badges, and front straps that sit IN FRONT OF the inner shirt. If the character does NOT wear an outer layer over their inner top, output a 100% solid pure #FF00FF magenta image. COMPLETELY ERASE sleeves/arms/hands, inner top, torso skin, pants/skirt, head, hair, bags, straps, and tail.',
   },
   {
     id: 'arms_sleeves',
@@ -74,7 +91,7 @@ export const UNIVERSAL_LAYERS = [
     label: '后发轮廓',
     maxAreaRatio: 0.50,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED + CONTINUOUS BACK FILL): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s back hair behind the head, ears, neck, and shoulders — smoothly and continuously inpainting solid hair behind the neck and back of head with ZERO empty holes — on a 100% solid uniform pure neon magenta (#FF00FF) background. Keep the top silhouette slightly tucked INSIDE the original head crown outline so it never pokes above the front crown during head turns. COMPLETELY ERASE front forehead bangs, cheek-framing side hair locks, top headgear/animal ears, face, neck, body, clothes, and tail.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED + CONTINUOUS BACK FILL): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s main back hair mass behind the head, ears, neck, and shoulders — smoothly and continuously inpainting solid hair behind the neck and back of head with ZERO empty holes — on a 100% solid uniform pure neon magenta (#FF00FF) background. Keep the top silhouette slightly tucked INSIDE the original head crown outline so it never pokes above the front crown during head turns. COMPLETELY ERASE front forehead bangs, cheek-framing side hair locks, ALL side pigtails / twin-tails / side buns / ear-level side tufts (those belong strictly to the separate hair_sides layer — NEVER duplicate pigtails or side locks onto back_hair!), top headgear/animal ears, face, neck, body, clothes, and tail.',
   },
   {
     id: 'hair_bangs',
@@ -92,11 +109,11 @@ export const UNIVERSAL_LAYERS = [
   },
   {
     id: 'headgear',
-    label: '头饰与兽耳',
+    label: '头饰/帽子/光环/兽耳',
     optional: true,
     maxAreaRatio: 0.25,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s top headgear — animal ears, horns, ribbons, bows, hair clips, or hat — on a 100% solid uniform pure neon magenta (#FF00FF) background, extending their bottom bases slightly downward (~20px) so they tuck behind the hair crown. If the character has NO headgear or animal ears, output 100% solid #FF00FF. COMPLETELY ERASE all hair, face, and body.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. Output ONLY the character\'s actual headgear/head accessories visible in the input image — such as animal ears or horns (ONLY if the character truly has them — NEVER invent animal ears!), halos, hats, nurse caps, crowns, headbands, ribbons, bows, or hair clips — on a 100% solid uniform pure neon magenta (#FF00FF) background. Only extend the hidden bottom base slightly downward (~20px) for ears/horns/back-mounted hats that tuck behind the hair crown; keep front-pinned caps, clips, ribbons, and floating halos crisp with exact original silhouettes. If the character has NO headgear or animal ears, output 100% solid #FF00FF. COMPLETELY ERASE all hair, face, and body.',
   },
   {
     id: 'ears_human',
@@ -141,21 +158,21 @@ export const UNIVERSAL_LAYERS = [
     label: '微笑闭眼与张口',
     maxAreaRatio: 0.10,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. DO NOT zoom in! Output ONLY two small floating alternate facial parts at the EXACT eye and mouth coordinates on a 100% solid uniform pure neon magenta (#FF00FF) background: (1) BOTH happy upward-curved closed smiling eyelash arcs (completely closed, no open eyes/iris) and (2) an open happy anime "A" mouth (dark lip outline, pink-red cavity, white upper teeth row at top, soft pink tongue at bottom). COMPLETELY ERASE skin, eyebrows, nose, hair, ears, and body.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, original artist brushwork/lineart color/shading style, and pixel position as the input reference image. DO NOT zoom in! Output ONLY two small floating alternate facial parts matching the EXACT drawing style of the input artwork at the EXACT eye and mouth coordinates on a 100% solid uniform pure neon magenta (#FF00FF) background: (1) BOTH happy upward-curved closed smiling eyelash arcs matching the original eyelash color & stroke weight (completely closed, no open eyes/iris) and (2) an open happy "A" mouth matching the original lip lineart & coloring style (lip outline, pink-red cavity, white upper teeth row at top, soft pink tongue at bottom). COMPLETELY ERASE skin, eyebrows, nose, hair, ears, and body.',
   },
   {
     id: 'mouth_pout',
     label: 'O/U 嘟嘴圆唇',
     maxAreaRatio: 0.04,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. DO NOT zoom in! Output ONLY a single tiny cute rounded anime "O"/"U" open pout mouth (crisp dark outline, soft pink-red interior) at the EXACT mouth coordinates of the reference image on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE everything else.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, original artist brushwork/lineart color/shading style, and pixel position as the input reference image. DO NOT zoom in! Output ONLY a single tiny rounded "O"/"U" open pout mouth matching the EXACT lip lineart color, brush weight, and coloring style of the input artwork at the EXACT mouth coordinates of the reference image on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE everything else.',
   },
   {
     id: 'eyes_starry',
     label: '星星眼星芒',
     maxAreaRatio: 0.05,
     prompt:
-      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, and pixel position as the input reference image. DO NOT zoom in! Output ONLY two tiny cute sparkling anime four-pointed star eye highlight overlays (bright white/pastel-gold stars + tiny sparkle dots) positioned cleanly inside the EXACT left and right iris centers on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE everything else.',
+      'LIVE2D PART ISOLATION (PIXEL-LOCKED): Keep the EXACT same 3:4 canvas framing, scale, original artist brushwork/coloring style, and pixel position as the input reference image. DO NOT zoom in! Output ONLY two tiny sparkling four-pointed star eye highlight overlays matching the input artwork\'s rendering style (bright white/pastel-gold stars + tiny sparkle dots) positioned cleanly inside the EXACT left and right iris centers on a 100% solid uniform pure neon magenta (#FF00FF) background. COMPLETELY ERASE everything else.',
   },
 ];
 
@@ -209,6 +226,8 @@ export async function runAutoDecompose({
   apiUrl,
   modelName = 'Custom NB3 Character',
   alreadyFront = true,
+  styleNote = '',
+  preGeneratedMasterPath = '',
   concurrency = 1,
   minIntervalMs = 16800,
   maxPerMinute = 4,
@@ -278,17 +297,21 @@ export async function runAutoDecompose({
   };
 
   try {
-    // Stage 1: Master Front Sheet on #FF00FF (supports checkpoint resume!)
+    // Stage 1: Master Front Sheet on #FF00FF (supports pre-approved preview & checkpoint resume!)
     const masterPath = path.join(rawDir, 'master_front.png');
-    if (resume && fs.existsSync(masterPath) && fs.statSync(masterPath).size > 20000) {
+    if (preGeneratedMasterPath && fs.existsSync(preGeneratedMasterPath) && fs.statSync(preGeneratedMasterPath).size > 20000) {
+      fs.copyFileSync(preGeneratedMasterPath, masterPath);
+      completed += 1;
+      emit({ stage: 'master', layerId: 'master_front', status: 'done', message: '已采用用户确认的正面化基准图，跳过 Stage 1 直接进入 17 组拆层...' });
+    } else if (resume && fs.existsSync(masterPath) && fs.statSync(masterPath).size > 20000) {
       completed += 1;
       emit({ stage: 'master', layerId: 'master_front', status: 'done', message: '复用已有正面基准图 (checkpoint resume)...' });
     } else {
-      emit({ stage: 'master', layerId: 'master_front', status: 'running', message: 'Stage 1: 正在生成纯品红抠像背景正面基准图...' });
+      emit({ stage: 'master', layerId: 'master_front', status: 'running', message: 'Stage 1: 正在以严格保留原画风模式生成纯品红正面基准图...' });
       const { buffer: masterBuf } = await callNb3({
         mode: 'img2img',
         imagePath: inputPath,
-        prompt: alreadyFront ? MASTER_FROM_FRONT_PROMPT : MASTER_FROM_ANY_POSE_PROMPT,
+        prompt: buildMasterPrompt({ alreadyFront, styleNote }),
         aspectRatio: '3:4',
         imageSize: '2K',
         beforeAttempt: paceGate,

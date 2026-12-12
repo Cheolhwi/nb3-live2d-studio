@@ -1,6 +1,7 @@
 import type { BoneOverride, BoneOverrideMap } from '../types/deformerTree';
 import type {
   BoneOverrideTrack,
+  DrawOrderTrack,
   MotionClip,
   MotionKeyframe,
   MotionTrack,
@@ -1760,6 +1761,7 @@ interface ArmChannelBuffers {
   paramArm: number[];
   paramBend: number[];
   paramWrist: number[];
+  drawOrderOffset: number[];
   hasWrist: boolean;
 }
 
@@ -1799,6 +1801,14 @@ export function retargetSkeletonToMotionClip(
   const neck0: Vec3 =
     upperTorsoIdx >= 0 ? readPos(frame0Pos, upperTorsoIdx) : [pelvis0[0], pelvis0[1] + 0.5, pelvis0[2]];
   const torsoHeight = Math.max(1e-4, vecLen(vecSub(neck0, pelvis0)));
+  const torsoWidth = (() => {
+    if (joints.leftShoulder >= 0 && joints.rightShoulder >= 0) {
+      const lSh0 = readPos(frame0Pos, joints.leftShoulder);
+      const rSh0 = readPos(frame0Pos, joints.rightShoulder);
+      return Math.max(torsoHeight * 0.35, vecLen(vecSub(lSh0, rSh0)));
+    }
+    return torsoHeight * 0.55;
+  })();
 
   // Rest spine segment directions in basis0 (for relative spinal curvature)
   const spineIdx = joints.spine >= 0 ? joints.spine : joints.pelvis;
@@ -1920,6 +1930,7 @@ export function retargetSkeletonToMotionClip(
     paramArm: new Array<number>(frameCount).fill(0),
     paramBend: new Array<number>(frameCount).fill(0),
     paramWrist: new Array<number>(frameCount).fill(0),
+    drawOrderOffset: new Array<number>(frameCount).fill(0),
     hasWrist,
   });
 
@@ -2126,6 +2137,15 @@ export function retargetSkeletonToMotionClip(
     angleZArr[f] = clamp(finiteOr(headAngleZ), -28, 28);
 
     // --- 3. Left & Right 3-Segment Arms (Frontal 2D Projection + Clamped 2.5D Foreshortening) ---
+    const chestPos: Vec3 =
+      chestIdx >= 0
+        ? readPos(posBuf, chestIdx)
+        : [
+            (pelvisPos[0] + neckPos[0]) * 0.5,
+            (pelvisPos[1] + neckPos[1]) * 0.5,
+            (pelvisPos[2] + neckPos[2]) * 0.5,
+          ];
+
     const solveArm = (
       sideSign: 1 | -1,
       shIdx: number,
@@ -2283,6 +2303,19 @@ export function retargetSkeletonToMotionClip(
       buf.paramArm[f] = mapUpperDeltaToArmParam(upperLocalDeg, sideSign);
       buf.paramBend[f] = mapForearmDeltaToBendParam(forearmLocalDeg, sideSign);
 
+      // Depth-driven arm draw-order offset: lift forearm & hand in front of torso when crossing
+      // in front of chest, or tuck behind when clearly reaching behind the torso.
+      const wrRelChest = vecSub(wr, chestPos);
+      const wristForwardZ = vecDot(wrRelChest, basis0.z) / torsoHeight;
+      const wristCrossX = Math.abs(vecDot(wrRelChest, basis0.x));
+      if (wristForwardZ > 0.16 && wristCrossX < torsoWidth * 0.55) {
+        buf.drawOrderOffset[f] = 12;
+      } else if (wristForwardZ < -0.18) {
+        buf.drawOrderOffset[f] = -6;
+      } else {
+        buf.drawOrderOffset[f] = 0;
+      }
+
       // Optional wrist bend when fingertip / hand-end joint exists
       if (tipIdx >= 0) {
         const h3 = vecSub(readPos(posBuf, tipIdx), wr);
@@ -2382,6 +2415,8 @@ export function retargetSkeletonToMotionClip(
     { deformerId: 'D_spine_chest', channel: 'ty', mode: 'override', keyframes: finalize(spineChestTy, 0.12) },
   ];
 
+  const drawOrderTracks: DrawOrderTrack[] = [];
+
   const pushArmTracks = (side: 'R' | 'L', buf: ArmChannelBuffers): void => {
     const armParam: ParamId = side === 'R' ? 'ParamArmR' : 'ParamArmL';
     const bendParam: ParamId = side === 'R' ? 'ParamArmRBend' : 'ParamArmLBend';
@@ -2413,6 +2448,24 @@ export function retargetSkeletonToMotionClip(
       { deformerId: forearmId, channel: 'scaleX', mode: 'override', keyframes: forearmScaleKfs },
       { deformerId: forearmId, channel: 'scaleY', mode: 'override', keyframes: forearmScaleKfs.map((k) => ({ ...k })) }
     );
+
+    let hasDrawOrderExcursion = false;
+    for (let i = 0; i < buf.drawOrderOffset.length; i++) {
+      if (Math.abs(buf.drawOrderOffset[i]) > 1e-3) {
+        hasDrawOrderExcursion = true;
+        break;
+      }
+    }
+    if (hasDrawOrderExcursion) {
+      const doKfs = finalize(buf.drawOrderOffset, 0.25);
+      const armDrawOrderParts = [`arm_${side}_forearm`, `hand_${side}`, `hand_${side}_open`];
+      for (const partId of armDrawOrderParts) {
+        drawOrderTracks.push({
+          partId,
+          keyframes: doKfs.map((k) => ({ ...k })),
+        });
+      }
+    }
   };
 
   if (hasRightArm) pushArmTracks('R', armR);
@@ -2432,6 +2485,7 @@ export function retargetSkeletonToMotionClip(
     fadeOut,
     tracks,
     boneOverrideTracks,
+    ...(drawOrderTracks.length > 0 ? { drawOrderTracks } : {}),
     sourceFormat: seq.sourceFormat,
   };
 }

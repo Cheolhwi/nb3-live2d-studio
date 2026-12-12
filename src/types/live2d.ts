@@ -1,4 +1,4 @@
-import type { DeformerTree } from './deformerTree';
+import type { DeformerTree, PartColorTint } from './deformerTree';
 
 export type {
   ArtMeshNode,
@@ -7,8 +7,11 @@ export type {
   BoneOverrideMap,
   DeformerNode,
   DeformerTree,
+  GlueBinding,
+  GlueVertexPair,
   MeshKeyform,
   MeshParamBinding,
+  PartColorTint,
   RotationDeformer,
   RotationKeyform,
   RotationParamBinding,
@@ -96,6 +99,36 @@ export interface PartRect {
   h: number;
 }
 
+export type HandSwapSide = 'left' | 'right' | 'both';
+
+export interface HandSwapMeta {
+  side: HandSwapSide;
+  label: string;
+  prompt: string;
+  /** Dedicated RotationDeformer id (`D_swap_<partId>`) parented to torso sway */
+  deformerId?: string;
+  createdAt?: string;
+}
+
+/** Default arm/hand part IDs hidden when a left-side or both-side hand swap is active (mirrors VTB-LIVE-2401's s手消失L/R). */
+export const DEFAULT_ARM_PART_IDS_L = [
+  'arm_L',
+  'arm_L_upper',
+  'arm_L_forearm',
+  'hand_L',
+  'arm_L_raised',
+  'hand_L_open',
+] as const;
+
+export const DEFAULT_ARM_PART_IDS_R = [
+  'arm_R',
+  'arm_R_upper',
+  'arm_R_forearm',
+  'hand_R',
+  'arm_R_raised',
+  'hand_R_open',
+] as const;
+
 export interface Live2DPartMeta {
   id: string;
   name: string;
@@ -110,6 +143,8 @@ export interface Live2DPartMeta {
   visible: boolean;
   opacity: number;
   clipBy?: string;
+  /** Present on AI-generated toggleable hand/prop swap overlays (VTB-LIVE-2401 handle/mic/tarot pattern) */
+  handSwap?: HandSwapMeta;
 }
 
 export interface ArmJointRig {
@@ -172,7 +207,9 @@ export interface PhysicsConfig {
   blinkInterval: number;
 }
 
-export type StudioMode = 'cursor' | 'demo' | 'manual';
+export type StudioMode = 'cursor' | 'demo' | 'manual' | 'webcam';
+
+export type PartTintScope = 'all' | Live2DPartMeta['group'];
 
 export interface RenderOptions {
   showMeshWireframe: boolean;
@@ -181,6 +218,10 @@ export interface RenderOptions {
   panX: number;
   panY: number;
   explode: number; // 0..1 exploded part-separation view
+  /** Toggle Glue seam bindings on/off for live before/after comparison (default true) */
+  enableGlue?: boolean;
+  /** Optional live global / per-group Multiply & Screen color tints */
+  groupTints?: Partial<Record<PartTintScope, PartColorTint>>;
 }
 
 export type EasingType =
@@ -227,6 +268,16 @@ export interface BoneOverrideTrack {
   keyframes: MotionKeyframe[];
 }
 
+export interface DrawOrderTrack {
+  partId: string;
+  keyframes: MotionKeyframe[];
+}
+
+export interface PartOpacityTrack {
+  partId: string;
+  keyframes: MotionKeyframe[];
+}
+
 export interface MotionClip {
   id: string;
   name: string;
@@ -237,8 +288,10 @@ export interface MotionClip {
   fadeOut: number;
   tracks: MotionTrack[];
   boneOverrideTracks?: BoneOverrideTrack[];
-  source?: 'builtin' | 'motion3';
-  sourceFormat?: 'builtin' | 'motion3' | 'bvh' | 'kimodo' | 'arkit';
+  drawOrderTracks?: DrawOrderTrack[];
+  partOpacityTracks?: PartOpacityTrack[];
+  source?: 'builtin' | 'motion3' | 'gesture';
+  sourceFormat?: 'builtin' | 'motion3' | 'bvh' | 'kimodo' | 'arkit' | 'gesture';
 }
 
 export interface MotionPlaybackState {
@@ -341,93 +394,127 @@ export const EXPRESSION_PRESETS: ExpressionPreset[] = [
     description: '标准正面柔和微笑',
     params: {
       ParamEyeLOpen: 1, ParamEyeROpen: 1, ParamEyeLSmile: 0, ParamEyeRSmile: 0, ParamEyeStarry: 0,
+      ParamEyeBallX: 0, ParamEyeBallY: 0,
       ParamBrowLY: 0, ParamBrowRY: 0, ParamBrowLAngle: 0, ParamBrowRAngle: 0, ParamBrowLForm: 0, ParamBrowRForm: 0,
       ParamMouthOpenY: 0, ParamMouthForm: 0.25, ParamMouthFunnel: 0, ParamMouthPucker: 0, ParamMouthX: 0,
-      ParamCheekPuff: 0, ParamCheek: 0.22,
-    },
-  },
-  {
-    id: 'happy',
-    name: 'Happy',
-    nameZh: '元气开心',
-    description: '笑眼开口大笑 + 微微星芒',
-    params: {
-      ParamEyeLOpen: 0.94, ParamEyeROpen: 0.94, ParamEyeLSmile: 0.72, ParamEyeRSmile: 0.72, ParamEyeStarry: 0.4,
-      ParamBrowLY: 0.45, ParamBrowRY: 0.45, ParamBrowLAngle: 0.22, ParamBrowRAngle: 0.22, ParamBrowLForm: 0.35, ParamBrowRForm: 0.35,
-      ParamMouthOpenY: 0.88, ParamMouthForm: 0.95, ParamMouthFunnel: 0.08, ParamMouthPucker: 0, ParamMouthX: 0,
-      ParamCheekPuff: 0, ParamCheek: 0.82,
-    },
-  },
-  {
-    id: 'wink',
-    name: 'Wink',
-    nameZh: '俏皮 Wink',
-    description: '单眼闭眼微笑 + 俏皮开口',
-    params: {
-      ParamEyeLOpen: 0, ParamEyeROpen: 1.02, ParamEyeLSmile: 1.0, ParamEyeRSmile: 0.35, ParamEyeStarry: 0.35,
-      ParamBrowLY: 0.2, ParamBrowRY: 0.45, ParamBrowLAngle: 0.3, ParamBrowRAngle: 0.15, ParamBrowLForm: 0.25, ParamBrowRForm: 0.35,
-      ParamMouthOpenY: 0.56, ParamMouthForm: 0.88, ParamMouthFunnel: 0, ParamMouthPucker: 0, ParamMouthX: 0.35,
-      ParamCheekPuff: 0, ParamCheek: 0.68,
-    },
-  },
-  {
-    id: 'starry',
-    name: 'Starry Wow',
-    nameZh: '星芒惊喜',
-    description: '闪亮星星眼 + O 型嘟嘴',
-    params: {
-      ParamEyeLOpen: 1.2, ParamEyeROpen: 1.2, ParamEyeLSmile: 0.15, ParamEyeRSmile: 0.15, ParamEyeStarry: 1.0,
-      ParamBrowLY: 0.85, ParamBrowRY: 0.85, ParamBrowLAngle: 0.3, ParamBrowRAngle: 0.3, ParamBrowLForm: 0.6, ParamBrowRForm: 0.6,
-      ParamMouthOpenY: 0.84, ParamMouthForm: -0.25, ParamMouthFunnel: 0.92, ParamMouthPucker: 0.45, ParamMouthX: 0,
-      ParamCheekPuff: 0, ParamCheek: 0.58,
+      ParamTongueOut: 0, ParamCheekPuff: 0, ParamCheek: 0.22,
     },
   },
   {
     id: 'shy',
-    name: 'Shy Pout',
-    nameZh: '鼓腮害羞',
-    description: '脸颊鼓腮泛红 + 嘟嘴',
+    name: 'Shy Blush',
+    nameZh: '脸红害羞',
+    description: '双颊绯红泛晕 + 害羞微抿轻嘟嘴',
     params: {
-      ParamEyeLOpen: 0.9, ParamEyeROpen: 0.9, ParamEyeLSmile: 0.25, ParamEyeRSmile: 0.25, ParamEyeStarry: 0,
-      ParamBrowLY: 0.2, ParamBrowRY: 0.2, ParamBrowLAngle: 0.55, ParamBrowRAngle: 0.55, ParamBrowLForm: 0.4, ParamBrowRForm: 0.4,
-      ParamMouthOpenY: 0.24, ParamMouthForm: -0.45, ParamMouthFunnel: 0.4, ParamMouthPucker: 0.95, ParamMouthX: -0.2,
-      ParamCheekPuff: 0.92, ParamCheek: 1.0,
+      ParamEyeLOpen: 0.88, ParamEyeROpen: 0.88, ParamEyeLSmile: 0.28, ParamEyeRSmile: 0.28, ParamEyeStarry: 0,
+      ParamEyeBallX: 0.22, ParamEyeBallY: -0.08,
+      ParamBrowLY: 0.22, ParamBrowRY: 0.22, ParamBrowLAngle: 0.56, ParamBrowRAngle: 0.56, ParamBrowLForm: 0.42, ParamBrowRForm: 0.42,
+      ParamMouthOpenY: 0.16, ParamMouthForm: -0.22, ParamMouthFunnel: 0.22, ParamMouthPucker: 0.65, ParamMouthX: -0.16,
+      ParamTongueOut: 0, ParamCheekPuff: 0.45, ParamCheek: 1.0,
+    },
+  },
+  {
+    id: 'wink',
+    name: 'Playful Wink',
+    nameZh: '俏皮 Wink',
+    description: '单眼闭眼笑弧 + 歪嘴俏皮吐舌',
+    params: {
+      ParamEyeLOpen: 0, ParamEyeROpen: 1.0, ParamEyeLSmile: 1.0, ParamEyeRSmile: 0.55, ParamEyeStarry: 0.42,
+      ParamEyeBallX: 0, ParamEyeBallY: 0,
+      ParamBrowLY: 0.18, ParamBrowRY: 0.42, ParamBrowLAngle: 0.28, ParamBrowRAngle: 0.16, ParamBrowLForm: 0.25, ParamBrowRForm: 0.35,
+      ParamMouthOpenY: 0.42, ParamMouthForm: 1.0, ParamMouthFunnel: 0, ParamMouthPucker: 0, ParamMouthX: 0.6,
+      ParamTongueOut: 1.0, ParamCheekPuff: 0, ParamCheek: 0.72,
+    },
+  },
+  {
+    id: 'starry',
+    name: 'Starry Heart',
+    nameZh: '星芒心动',
+    description: '闪亮星星眼 + 绯红笑颊 + 雀跃开口笑',
+    params: {
+      ParamEyeLOpen: 1.18, ParamEyeROpen: 1.18, ParamEyeLSmile: 0.32, ParamEyeRSmile: 0.32, ParamEyeStarry: 1.0,
+      ParamEyeBallX: 0, ParamEyeBallY: 0.08,
+      ParamBrowLY: 0.65, ParamBrowRY: 0.65, ParamBrowLAngle: 0.25, ParamBrowRAngle: 0.25, ParamBrowLForm: 0.5, ParamBrowRForm: 0.5,
+      ParamMouthOpenY: 0.62, ParamMouthForm: 0.92, ParamMouthFunnel: 0.15, ParamMouthPucker: 0, ParamMouthX: 0,
+      ParamTongueOut: 0, ParamCheekPuff: 0, ParamCheek: 0.88,
     },
   },
   {
     id: 'smile_closed',
     name: 'Sweet Smile',
     nameZh: '眯眼甜笑',
-    description: '双眼微笑闭合 + 开口笑',
+    description: '双眼微笑闭合 + 开心开口笑',
     params: {
       ParamEyeLOpen: 0, ParamEyeROpen: 0, ParamEyeLSmile: 1.0, ParamEyeRSmile: 1.0, ParamEyeStarry: 0,
-      ParamBrowLY: 0.38, ParamBrowRY: 0.38, ParamBrowLAngle: 0.25, ParamBrowRAngle: 0.25, ParamBrowLForm: 0.3, ParamBrowRForm: 0.3,
-      ParamMouthOpenY: 0.68, ParamMouthForm: 0.85, ParamMouthFunnel: 0, ParamMouthPucker: 0, ParamMouthX: 0,
-      ParamCheekPuff: 0, ParamCheek: 0.78,
+      ParamEyeBallX: 0, ParamEyeBallY: 0,
+      ParamBrowLY: 0.42, ParamBrowRY: 0.42, ParamBrowLAngle: 0.25, ParamBrowRAngle: 0.25, ParamBrowLForm: 0.32, ParamBrowRForm: 0.32,
+      ParamMouthOpenY: 0.68, ParamMouthForm: 0.92, ParamMouthFunnel: 0, ParamMouthPucker: 0, ParamMouthX: 0,
+      ParamTongueOut: 0, ParamCheekPuff: 0, ParamCheek: 0.82,
     },
   },
   {
-    id: 'focused',
-    name: 'Focused',
-    nameZh: '专注观察',
-    description: '微眯双目 + 认真神态',
+    id: 'sluggish',
+    name: 'Sluggish',
+    nameZh: '呆呆眼',
+    description: '半合无神死鱼眼 + 低垂平眉 + 发呆微张嘴',
     params: {
-      ParamEyeLOpen: 0.82, ParamEyeROpen: 0.82, ParamEyeLSmile: 0, ParamEyeRSmile: 0, ParamEyeStarry: 0,
-      ParamBrowLY: -0.35, ParamBrowRY: -0.35, ParamBrowLAngle: -0.45, ParamBrowRAngle: -0.45, ParamBrowLForm: -0.35, ParamBrowRForm: -0.35,
-      ParamMouthOpenY: 0, ParamMouthForm: -0.35, ParamMouthFunnel: 0, ParamMouthPucker: 0.18, ParamMouthX: 0,
-      ParamCheekPuff: 0, ParamCheek: 0.1,
+      ParamEyeLOpen: 0.56, ParamEyeROpen: 0.56, ParamEyeLSmile: 0, ParamEyeRSmile: 0, ParamEyeStarry: 0,
+      ParamEyeBallX: 0, ParamEyeBallY: -0.1,
+      ParamBrowLY: -0.35, ParamBrowRY: -0.35, ParamBrowLAngle: 0.1, ParamBrowRAngle: 0.1, ParamBrowLForm: -0.15, ParamBrowRForm: -0.15,
+      ParamMouthOpenY: 0.14, ParamMouthForm: -0.32, ParamMouthFunnel: 0.15, ParamMouthPucker: 0.12, ParamMouthX: 0,
+      ParamTongueOut: 0, ParamCheekPuff: 0, ParamCheek: 0,
     },
   },
   {
-    id: 'smug',
-    name: 'Smug',
-    nameZh: '得意坏笑',
-    description: '半眯眼 + 歪嘴自信笑',
+    id: 'cry',
+    name: 'Teary Cry',
+    nameZh: '委屈哭哭',
+    description: '上挑委屈眉 + 泪光星芒微眯眼 + 撇嘴委屈',
     params: {
-      ParamEyeLOpen: 0.72, ParamEyeROpen: 0.66, ParamEyeLSmile: 0.45, ParamEyeRSmile: 0.45, ParamEyeStarry: 0,
-      ParamBrowLY: 0.32, ParamBrowRY: -0.22, ParamBrowLAngle: -0.35, ParamBrowRAngle: -0.15, ParamBrowLForm: 0.25, ParamBrowRForm: -0.25,
-      ParamMouthOpenY: 0, ParamMouthForm: 0.85, ParamMouthFunnel: 0, ParamMouthPucker: 0, ParamMouthX: 0.68,
-      ParamCheekPuff: 0, ParamCheek: 0.35,
+      ParamEyeLOpen: 0.78, ParamEyeROpen: 0.78, ParamEyeLSmile: 0.15, ParamEyeRSmile: 0.15, ParamEyeStarry: 0.48,
+      ParamEyeBallX: 0, ParamEyeBallY: 0.12,
+      ParamBrowLY: 0.28, ParamBrowRY: 0.28, ParamBrowLAngle: 0.85, ParamBrowRAngle: 0.85, ParamBrowLForm: 0.65, ParamBrowRForm: 0.65,
+      ParamMouthOpenY: 0.24, ParamMouthForm: -0.82, ParamMouthFunnel: 0.2, ParamMouthPucker: 0.42, ParamMouthX: 0,
+      ParamTongueOut: 0, ParamCheekPuff: 0, ParamCheek: 0.65,
+    },
+  },
+  {
+    id: 'angry',
+    name: 'Angry Pout',
+    nameZh: '生气鼓腮',
+    description: '锐利八字眉 + 凌厉眼神 + 气呼呼鼓腮',
+    params: {
+      ParamEyeLOpen: 0.8, ParamEyeROpen: 0.8, ParamEyeLSmile: 0, ParamEyeRSmile: 0, ParamEyeStarry: 0,
+      ParamEyeBallX: 0, ParamEyeBallY: 0,
+      ParamBrowLY: -0.68, ParamBrowRY: -0.68, ParamBrowLAngle: -0.92, ParamBrowRAngle: -0.92, ParamBrowLForm: -0.6, ParamBrowRForm: -0.6,
+      ParamMouthOpenY: 0.16, ParamMouthForm: -0.82, ParamMouthFunnel: 0.15, ParamMouthPucker: 0.52, ParamMouthX: 0,
+      ParamTongueOut: 0, ParamCheekPuff: 0.9, ParamCheek: 0.52,
+    },
+  },
+  {
+    id: 'shock',
+    name: 'Shocked',
+    nameZh: '震惊失色',
+    description: '极度睁大双眼 + 眉毛上挑 + 惊愕倒吸气',
+    params: {
+      ParamEyeLOpen: 1.25, ParamEyeROpen: 1.25, ParamEyeLSmile: 0, ParamEyeRSmile: 0, ParamEyeStarry: 0,
+      ParamEyeBallX: 0, ParamEyeBallY: 0,
+      ParamBrowLY: 1.0, ParamBrowRY: 1.0, ParamBrowLAngle: 0.2, ParamBrowRAngle: 0.2, ParamBrowLForm: 0.62, ParamBrowRForm: 0.62,
+      ParamMouthOpenY: 0.52, ParamMouthForm: -1.0, ParamMouthFunnel: 0.55, ParamMouthPucker: 0.2, ParamMouthX: 0,
+      ParamTongueOut: 0, ParamCheekPuff: 0, ParamCheek: 0.05,
+    },
+  },
+  {
+    id: 'gloomy',
+    name: 'Gloomy',
+    nameZh: '黑脸阴沉',
+    description: '低眉冷视 + 无高光压抑神态',
+    params: {
+      ParamEyeLOpen: 0.62, ParamEyeROpen: 0.62, ParamEyeLSmile: 0, ParamEyeRSmile: 0, ParamEyeStarry: 0,
+      ParamEyeBallX: 0, ParamEyeBallY: -0.25,
+      ParamBrowLY: -0.6, ParamBrowRY: -0.6, ParamBrowLAngle: -0.45, ParamBrowRAngle: -0.45, ParamBrowLForm: -0.4, ParamBrowRForm: -0.4,
+      ParamMouthOpenY: 0, ParamMouthForm: -0.7, ParamMouthFunnel: 0, ParamMouthPucker: 0.1, ParamMouthX: 0,
+      ParamTongueOut: 0, ParamCheekPuff: 0, ParamCheek: 0,
     },
   },
 ];

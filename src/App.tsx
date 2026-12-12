@@ -1,33 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createDefaultParams,
+  DEFAULT_ARM_PART_IDS_L,
+  DEFAULT_ARM_PART_IDS_R,
   EXPRESSION_PRESETS,
   PARAM_DEFINITIONS,
   VOWEL_PRESETS,
+  type DeformerNode,
   type DeformerTree,
+  type HandSwapSide,
   type Live2DPartMeta,
   type MotionClip,
   type MotionPlaybackState,
   type ParamGroupId,
   type ParamId,
   type ParamValues,
+  type PartColorTint,
+  type PartTintScope,
   type PhysicsConfig,
   type RenderOptions,
   type RigManifest,
   type RotationKeyform,
   type StudioMode,
 } from './types/live2d';
-import type {
-  KimodoEngineState,
-  KimodoGenerateMetrics,
-  KimodoGenerateRequest,
-  KimodoGenerateResponse,
-  KimodoHealthResponse,
-  KimodoMotionPayload,
-  KimodoSavedMotionMeta,
-} from './types/kimodo';
 import { Live2DPhysicsEngine } from './engine/physics';
-import { BUILTIN_MOTIONS, DEFAULT_COMBO_IDS, Live2DMotionPlayer } from './engine/motionPlayer';
+import {
+  Live2DLipSyncEngine,
+  type LipSyncStatus,
+} from './engine/lipSync';
+import { Live2DMotionPlayer } from './engine/motionPlayer';
+import { VTB2401_DEFAULT_COMBO_IDS, VTB2401_MOTIONS } from './engine/vtb2401Motions';
 import { parseMotion3Json } from './engine/motion3Parser';
 import { parseArkitJson, parseAudio2FaceCsv } from './engine/arkitRetargeter';
 import {
@@ -38,13 +40,34 @@ import {
 import { attachKimodoFacialTracks } from './engine/kimodoExpressionMapper';
 import { compileAutoDeformerTree } from './engine/autoRigCompiler';
 import { worldDeltaToMeshLocalDelta } from './engine/deformerEvaluator';
-import { Live2DWebGLRenderer } from './engine/webglRenderer';
+import {
+  Live2DWebGLRenderer,
+  type EffectiveDrawOrderInfo,
+} from './engine/webglRenderer';
+import {
+  Live2DWebcamFaceTracker,
+  WEBCAM_DRIVEN_PARAM_IDS,
+  WEBCAM_HEAD_BODY_COUNT,
+  WEBCAM_PARAM_COUNT,
+  type WebcamTrackerStatus,
+} from './engine/webcamFaceTracker';
 import { PartsStripView } from './components/PartsStripView';
 import { AutoDecomposeView } from './components/AutoDecomposeView';
 import { MotionPanel } from './components/MotionPanel';
-import { KimodoDraftRail, type KimodoDraftEntry } from './components/KimodoDraftRail';
+import { HandSwapPanel } from './components/HandSwapPanel';
+import { LipSyncPanel, type LipSyncPanelHandle } from './components/LipSyncPanel';
+import {
+  WebcamTrackerOverlay,
+  type WebcamTrackerOverlayHandle,
+} from './components/WebcamTrackerOverlay';
 import { LayersPanel } from './components/LayersPanel';
 import { ModelSelector } from './components/ModelSelector';
+import { ExportMenu } from './components/ExportMenu';
+import {
+  exportCubism4ZipInBrowser,
+  exportLayeredPsdInBrowser,
+} from './export/cubismBundleExporter';
+import type { Moc3TargetVersion } from './export/moc3Writer';
 import { DeformerPanel, type SaveStatus } from './components/DeformerPanel';
 import {
   Live2DStage,
@@ -54,25 +77,35 @@ import {
 } from './components/Live2DStage';
 import { SwissSlider } from './components/SwissSlider';
 import {
+  addOrReplaceGlueBinding,
   addParamBindingToDeformer,
   applyArtMeshBrushStrokeInPlace,
+  autoBuildGlueBinding,
   createDeformerNode,
   deleteDeformerNode,
   ensureArtMeshSculptBinding,
   getPartDrawOrderMap,
   movePartDrawOrder,
+  removeGlueBinding,
   removeParamBindingFromDeformer,
   reorderPartRelativeToTarget,
   reparentArtMeshNode,
   reparentDeformerNode,
+  resetAllArtMeshColorTints,
   resetAllDrawOrders,
+  setArtMeshColorTint,
+  setGlueIntensity,
   setPartDrawOrder,
+  synthesize4CornersOnDeformerBinding,
+  synthesize4CornersOnMeshBinding,
+  toggleGlueBinding,
 } from './utils/deformerOps';
 import {
   cloneDeformerTree,
   enumerateBindingKeyforms,
   findMatchingKeyformIndex,
   findNearestKeyformEntry,
+  getParamKeyformMarkers,
   isPhysicsOrAutoParam,
 } from './utils/keyformHelpers';
 
@@ -85,31 +118,6 @@ interface ModelEntry {
   isBuiltIn?: boolean;
   zipUrl?: string;
 }
-
-const VALID_KIMODO_STATES: ReadonlySet<KimodoEngineState> = new Set([
-  'offline',
-  'booting',
-  'weights_missing',
-  'ready',
-  'generating',
-  'benchmark_mlx',
-  'error',
-]);
-
-const OFFLINE_KIMODO_HEALTH: KimodoHealthResponse = {
-  ok: false,
-  state: 'offline',
-  ready: false,
-  engineMode: 'offline',
-  modelId: null,
-  skeleton: 'somaskel30',
-  installCommand: 'npm run kimodo:install',
-  startCommand: 'npm run kimodo:server',
-  message: 'Kimodo 本地服务未启动',
-  device: null,
-  cache: null,
-  savedMotionCount: 0,
-};
 
 const KIMODO_RETARGET_OPTIONS = {
   minForeshortenScale: 0.88,
@@ -149,7 +157,13 @@ export default function App() {
   const stageRef = useRef<Live2DStageHandle | null>(null);
   const rendererRef = useRef<Live2DWebGLRenderer | null>(null);
   const physicsRef = useRef<Live2DPhysicsEngine>(new Live2DPhysicsEngine());
-  const motionPlayerRef = useRef<Live2DMotionPlayer>(new Live2DMotionPlayer());
+  const lipSyncRef = useRef<Live2DLipSyncEngine>(new Live2DLipSyncEngine());
+  const lipSyncPanelRef = useRef<LipSyncPanelHandle | null>(null);
+  const webcamTrackerRef = useRef<Live2DWebcamFaceTracker>(new Live2DWebcamFaceTracker());
+  const webcamOverlayRef = useRef<WebcamTrackerOverlayHandle | null>(null);
+  const motionPlayerRef = useRef<Live2DMotionPlayer>(
+    new Live2DMotionPlayer(VTB2401_MOTIONS)
+  );
   const deformerTreeRef = useRef<DeformerTree | null>(null);
   const initialDeformerTreeRef = useRef<DeformerTree | null>(null);
   const manifestRef = useRef<RigManifest | null>(null);
@@ -168,28 +182,59 @@ export default function App() {
   );
   const [customMotions, setCustomMotions] = useState<MotionClip[]>([]);
   const [draftQueue, setDraftQueue] = useState<string[]>([]);
-  const [kimodoHealth, setKimodoHealth] = useState<KimodoHealthResponse | null>(null);
-  const [kimodoGenerating, setKimodoGenerating] = useState<boolean>(false);
-  const kimodoGeneratingRef = useRef<boolean>(false);
-  const [kimodoMetrics, setKimodoMetrics] = useState<KimodoGenerateMetrics | null>(null);
-  const [kimodoDrafts, setKimodoDrafts] = useState<KimodoDraftEntry[]>([]);
-  const [kimodoDraftRailOpen, setKimodoDraftRailOpen] = useState<boolean>(false);
 
-  const allMotions = useMemo(() => [...BUILTIN_MOTIONS, ...customMotions], [customMotions]);
+  const allMotions = useMemo(
+    () => [...VTB2401_MOTIONS, ...customMotions],
+    [customMotions]
+  );
 
   const [models, setModels] = useState<ModelEntry[]>(SAMPLE_MODELS);
+  const initialSavedModelIdRef = useRef<string>(
+    (() => {
+      try {
+        return window.sessionStorage.getItem('nb3_active_model_id') || '';
+      } catch {
+        return '';
+      }
+    })()
+  );
+  const discoveryDoneRef = useRef<boolean>(false);
   const [activeRigUrl, setActiveRigUrl] = useState<string>('./model/rig.json');
   const [currentModelId, setCurrentModelId] = useState<string>('default');
   const currentModelIdRef = useRef<string>('default');
   currentModelIdRef.current = currentModelId;
   const [serverOnline, setServerOnline] = useState<boolean>(false);
+  const serverOnlineRef = useRef<boolean>(false);
+  serverOnlineRef.current = serverOnline;
   const [hasServerKey, setHasServerKey] = useState<boolean>(false);
+  const [activeHandSwapId, setActiveHandSwapId] = useState<string | null>(null);
+  const activeHandSwapIdRef = useRef<string | null>(null);
+  activeHandSwapIdRef.current = activeHandSwapId;
+  const [handSwapGenerating, setHandSwapGenerating] = useState<boolean>(false);
 
   const [view, setView] = useState<AppView>('stage');
   const [leftPanelOpen, setLeftPanelOpen] = useState<boolean>(true);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
   const [inspectorTab, setInspectorTab] = useState<'params' | 'layers' | 'physics' | 'deformers'>('params');
+  const inspectorTabRef = useRef(inspectorTab);
+  inspectorTabRef.current = inspectorTab;
   const [activeParamGroup, setActiveParamGroup] = useState<ParamGroupId>('head');
+
+  // Lip Sync & Webcam discrete status (live waveform/telemetry push directly to DOM refs with 0 React re-renders)
+  const [lipSyncStatus, setLipSyncStatus] = useState<LipSyncStatus>(() =>
+    lipSyncRef.current.getStatus()
+  );
+  const [webcamStatus, setWebcamStatus] = useState<WebcamTrackerStatus>(() =>
+    webcamTrackerRef.current.getStatus()
+  );
+  const [webcamHeadOnly, setWebcamHeadOnly] = useState<boolean>(false);
+  const webcamHeadOnlyRef = useRef<boolean>(false);
+  webcamHeadOnlyRef.current = webcamHeadOnly;
+
+  // Dynamic DrawOrder live feedback for LayersPanel
+  const [effectiveDrawOrders, setEffectiveDrawOrders] = useState<
+    Record<string, EffectiveDrawOrderInfo>
+  >({});
 
   // Deformer Tree inspector, ArtMesh sculpting, Undo/Redo & Save state
   const [deformerTree, setDeformerTree] = useState<DeformerTree | null>(null);
@@ -217,6 +262,9 @@ export default function App() {
   const [isDeformerDirty, setIsDeformerDirty] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
   const [saveMessage, setSaveMessage] = useState('');
+  const [exportingLabel, setExportingLabel] = useState<string | null>(null);
+  const [exportToast, setExportToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const exportToastTimerRef = useRef<number | null>(null);
 
   const [showDeformerOverlay, setShowDeformerOverlay] = useState(false);
   const hasAutoOpenedOverlayRef = useRef(false);
@@ -233,7 +281,11 @@ export default function App() {
 
   const [mode, setMode] = useState<StudioMode>('cursor');
   const [activeExpr, setActiveExpr] = useState<string>('default');
+  const activeExprRef = useRef<string>('default');
+  activeExprRef.current = activeExpr;
   const [activeVowel, setActiveVowel] = useState<string>('REST');
+  const activeVowelRef = useRef<string>('REST');
+  activeVowelRef.current = activeVowel;
   const [fps, setFps] = useState(60);
 
   // Floating .peek hover preview in right Layers tab
@@ -272,6 +324,8 @@ export default function App() {
     panX: 0,
     panY: 0,
     explode: 0,
+    enableGlue: true,
+    groupTints: {},
   });
   const renderOptionsRef = useRef(renderOptions);
   renderOptionsRef.current = renderOptions;
@@ -296,16 +350,28 @@ export default function App() {
         if (!cancelled && mRes.ok) {
           const m = await mRes.json();
           if (Array.isArray(m.models) && m.models.length > 0) {
-            setModels(
-              m.models.map((item: { id: string; name: string; rigUrl: string; partCount?: number; zipUrl?: string }) => ({
+            const discovered: ModelEntry[] = m.models.map(
+              (item: { id: string; name: string; rigUrl: string; partCount?: number; zipUrl?: string }) => ({
                 id: item.id,
                 name: item.id === 'default' ? 'Mint Kemono（示例）' : item.id === 'katana_girl' ? '黑白太刀少女（示例）' : item.name,
                 rigUrl: item.rigUrl,
                 partCount: item.partCount ?? 0,
                 isDemo: item.id === 'default' || item.id === 'katana_girl',
                 zipUrl: item.zipUrl,
-              }))
+              })
             );
+            setModels(discovered);
+            const savedId = initialSavedModelIdRef.current;
+            const preferred =
+              (savedId ? discovered.find((d) => d.id === savedId) : undefined) ??
+              discovered.find((d) => d.id === 'default') ??
+              discovered[0];
+            discoveryDoneRef.current = true;
+            if (preferred) {
+              setActiveRigUrl(preferred.rigUrl);
+              setCurrentModelId(preferred.id);
+              currentModelIdRef.current = preferred.id;
+            }
             return;
           }
         }
@@ -323,6 +389,7 @@ export default function App() {
         }
       }
       if (!cancelled && verified.length > 0) setModels(verified);
+      discoveryDoneRef.current = true;
     }
     discover();
     return () => {
@@ -339,18 +406,19 @@ export default function App() {
 
     async function init() {
       try {
-        let res = await fetch(activeRigUrl, { cache: 'no-cache' });
+        const fetchUrl = activeRigUrl;
+        let res = await fetch(fetchUrl, { cache: 'no-cache' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         let ct = res.headers.get('content-type') || '';
         // Guard against Vite static publicFiles watcher lag returning index.html fallback
         if (ct.includes('text/html')) {
           await new Promise((r) => setTimeout(r, 450));
-          res = await fetch(activeRigUrl, { cache: 'no-cache' });
+          res = await fetch(fetchUrl, { cache: 'no-cache' });
           ct = res.headers.get('content-type') || '';
         }
         const rawText = await res.text();
         if (rawText.trimStart().startsWith('<')) {
-          throw new Error(`模型清单尚未就绪（返回了 HTML 页面，请刷新或重选模型）: ${activeRigUrl}`);
+          throw new Error(`模型清单尚未就绪（返回了 HTML 页面，请刷新或重选模型）: ${fetchUrl}`);
         }
         const data = JSON.parse(rawText) as RigManifest;
         if (cancelled) return;
@@ -398,6 +466,34 @@ export default function App() {
         for (const p of data.parts) {
           initialStates[p.id] = { visible: p.visible, opacity: p.opacity };
         }
+        const resolvedModelId = resolveModelIdFromUrl(activeRigUrl, models);
+        let savedSwapId = '';
+        try {
+          savedSwapId = window.sessionStorage.getItem(`nb3_active_hand_swap:${resolvedModelId}`) || '';
+        } catch {
+          // ignore storage errors
+        }
+        const restoredSwapPart = savedSwapId
+          ? data.parts.find((p) => p.id === savedSwapId && p.handSwap)
+          : undefined;
+        if (restoredSwapPart?.handSwap) {
+          const hideL = restoredSwapPart.handSwap.side === 'left' || restoredSwapPart.handSwap.side === 'both';
+          const hideR = restoredSwapPart.handSwap.side === 'right' || restoredSwapPart.handSwap.side === 'both';
+          const armLSet = new Set<string>(DEFAULT_ARM_PART_IDS_L);
+          const armRSet = new Set<string>(DEFAULT_ARM_PART_IDS_R);
+          for (const p of data.parts) {
+            if (p.handSwap) {
+              initialStates[p.id] = { visible: p.id === restoredSwapPart.id, opacity: p.opacity || 1 };
+            } else if (hideL && armLSet.has(p.id)) {
+              initialStates[p.id] = { visible: false, opacity: p.opacity };
+            } else if (hideR && armRSet.has(p.id)) {
+              initialStates[p.id] = { visible: false, opacity: p.opacity };
+            }
+          }
+          setActiveHandSwapId(restoredSwapPart.id);
+        } else {
+          setActiveHandSwapId(null);
+        }
         setPartStates(initialStates);
 
         if (canvasRef.current) {
@@ -405,6 +501,7 @@ export default function App() {
             rendererRef.current = new Live2DWebGLRenderer(canvasRef.current);
           }
           await rendererRef.current.loadManifest({ ...data, deformerTree: workingTree });
+          rendererRef.current.updatePartState(initialStates);
         }
 
         if (!cancelled) {
@@ -430,6 +527,13 @@ export default function App() {
     const resolvedId = resolveModelIdFromUrl(activeRigUrl, models);
     setCurrentModelId(resolvedId);
     currentModelIdRef.current = resolvedId;
+    if (discoveryDoneRef.current) {
+      try {
+        window.sessionStorage.setItem('nb3_active_model_id', resolvedId);
+      } catch {
+        // ignore storage errors
+      }
+    }
   }, [activeRigUrl, models]);
 
   useEffect(() => {
@@ -437,6 +541,8 @@ export default function App() {
       if (saveToastTimerRef.current !== null) {
         window.clearTimeout(saveToastTimerRef.current);
       }
+      lipSyncRef.current.dispose();
+      webcamTrackerRef.current.dispose();
       rendererRef.current?.dispose();
       rendererRef.current = null;
     };
@@ -457,6 +563,23 @@ export default function App() {
       rendererRef.current?.updatePartState(partStates);
     }
   }, [partStates, soloPartId, manifest]);
+
+  // Automatically start/stop local MediaPipe GPU webcam tracker when switching to/from 'webcam' mode
+  useEffect(() => {
+    const tracker = webcamTrackerRef.current;
+    if (mode === 'webcam') {
+      let cancelled = false;
+      setWebcamStatus({ ...tracker.getStatus(), mode: 'loading', error: null });
+      void tracker.start().then((st) => {
+        if (!cancelled) setWebcamStatus(st);
+      });
+      return () => {
+        cancelled = true;
+      };
+    } else if (tracker.getStatus().mode !== 'idle') {
+      setWebcamStatus(tracker.stop());
+    }
+  }, [mode]);
 
   // Global window pointer tracking so moving mouse to click expression buttons never snaps head back to center!
   useEffect(() => {
@@ -489,6 +612,16 @@ export default function App() {
       loop: initialMotion.loop,
       ts: 0,
     };
+    const initialLipSync = lipSyncRef.current.getStatusSnapshot();
+    let lastLipSyncUiTs = 0;
+    let lastWebcamUiTs = 0;
+    let prevWebcamStatusVersion = webcamTrackerRef.current.getStatusVersion();
+    let lipSyncWasSuspended = false;
+    let prevLipSyncMode = initialLipSync.mode;
+    let prevLipSyncActive = initialLipSync.active;
+    let prevLipSyncError = initialLipSync.error;
+    let lastDrawOrderSyncTs = 0;
+    const prevDrawOrderSig = new Map<string, string>();
 
     const tick = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
@@ -555,8 +688,46 @@ export default function App() {
         effectiveParams.ParamEyeBallY = Math.sin(t * 0.82) * 0.35;
       }
 
-      const allowAutoBlink = modeRef.current !== 'manual';
-      const allowMicroIdlePose = modeRef.current !== 'manual' && !motionResult.active;
+      // When testing preset expressions, playing motions, or testing AIUEO vowels,
+      // both webcam face tracking and real-time audio lip sync yield cleanly so tests never fight live capture.
+      const isTestOverrideActive =
+        motionResult.active ||
+        activeExprRef.current !== 'default' ||
+        activeVowelRef.current !== 'REST';
+
+      let webcamActiveFace = false;
+      if (modeRef.current === 'webcam') {
+        const tracker = webcamTrackerRef.current;
+        if (!isTestOverrideActive) {
+          const wRes = tracker.tickFast(now, dt);
+          if (wRes.active && wRes.weight > 1e-3) {
+            const ignoreWebcamFace = webcamHeadOnlyRef.current;
+            webcamActiveFace = !ignoreWebcamFace && (wRes.faceDetected || wRes.weight > 0.25);
+            const w = wRes.weight;
+            const vals = wRes.values;
+            const endIdx = ignoreWebcamFace ? WEBCAM_HEAD_BODY_COUNT : WEBCAM_PARAM_COUNT;
+
+            for (let i = 0; i < endIdx; i++) {
+              const pid = WEBCAM_DRIVEN_PARAM_IDS[i];
+              const targetVal = vals[i];
+              effectiveParams[pid] = effectiveParams[pid] + (targetVal - effectiveParams[pid]) * w;
+            }
+          }
+        }
+        const statusVer = tracker.getStatusVersion();
+        if (statusVer !== prevWebcamStatusVersion) {
+          prevWebcamStatusVersion = statusVer;
+          setWebcamStatus(tracker.getStatus());
+        }
+        if (now - lastWebcamUiTs >= 180) {
+          lastWebcamUiTs = now;
+          webcamOverlayRef.current?.updateTelemetry(tracker.getTelemetryText());
+        }
+      }
+
+      const allowAutoBlink = modeRef.current !== 'manual' && !webcamActiveFace;
+      const allowMicroIdlePose =
+        modeRef.current !== 'manual' && !motionResult.active && !webcamActiveFace;
       const solved = physicsRef.current.update(
         dt,
         effectiveParams,
@@ -573,6 +744,42 @@ export default function App() {
           if (typeof v === 'number') solved[key] = v;
         }
       }
+
+      // Live Web Audio Lip Sync overrides (yields automatically during expressions, motions, or AIUEO tests)
+      const lsStatus = lipSyncRef.current.getStatusSnapshot();
+      if (lsStatus.active) {
+        if (!isTestOverrideActive) {
+          lipSyncWasSuspended = false;
+          const ls = lipSyncRef.current.sampleFast();
+          solved.ParamMouthOpenY = ls.openY;
+          solved.ParamMouthForm = ls.form;
+          solved.ParamMouthFunnel = ls.funnel;
+          solved.ParamMouthPucker = ls.pucker;
+          if (now - lastLipSyncUiTs >= 33) {
+            lastLipSyncUiTs = now;
+            lipSyncPanelRef.current?.updateLive(ls.waveformBars, ls.vowel);
+          }
+        } else if (!lipSyncWasSuspended) {
+          lipSyncWasSuspended = true;
+          lipSyncPanelRef.current?.resetVisual();
+        }
+      } else {
+        lipSyncWasSuspended = false;
+      }
+      if (
+        lsStatus.mode !== prevLipSyncMode ||
+        lsStatus.active !== prevLipSyncActive ||
+        lsStatus.error !== prevLipSyncError
+      ) {
+        prevLipSyncMode = lsStatus.mode;
+        prevLipSyncActive = lsStatus.active;
+        prevLipSyncError = lsStatus.error;
+        setLipSyncStatus({ ...lsStatus });
+        if (!lsStatus.active) {
+          lipSyncPanelRef.current?.resetVisual();
+        }
+      }
+
       liveParamsRef.current = solved;
 
       const nextMotionState = motionResult.state;
@@ -594,8 +801,40 @@ export default function App() {
         solved,
         renderOptionsRef.current,
         t,
-        motionResult.boneOverrides
+        motionResult.boneOverrides,
+        motionResult.drawOrderOverrides,
+        motionResult.partOpacityOverrides
       );
+
+      if (inspectorTabRef.current === 'layers' && now - lastDrawOrderSyncTs >= 120) {
+        lastDrawOrderSyncTs = now;
+        const liveOrders = rendererRef.current?.getEffectiveDrawOrders();
+        if (liveOrders) {
+          let changed = Object.keys(liveOrders).length !== prevDrawOrderSig.size;
+          if (!changed) {
+            for (const partId in liveOrders) {
+              const info = liveOrders[partId];
+              const sig = `${Math.round(info.base)}:${Math.round(info.offset)}:${Math.round(info.effective)}`;
+              if (prevDrawOrderSig.get(partId) !== sig) {
+                changed = true;
+                break;
+              }
+            }
+          }
+          if (changed) {
+            prevDrawOrderSig.clear();
+            for (const partId in liveOrders) {
+              const info = liveOrders[partId];
+              prevDrawOrderSig.set(
+                partId,
+                `${Math.round(info.base)}:${Math.round(info.offset)}:${Math.round(info.effective)}`
+              );
+            }
+            setEffectiveDrawOrders({ ...liveOrders });
+          }
+        }
+      }
+
       stageRef.current?.syncOverlay();
       rafId = requestAnimationFrame(tick);
     };
@@ -655,8 +894,10 @@ export default function App() {
 
   const handlePlayDefaultCombo = useCallback(() => {
     pinnedManualParamsRef.current = {};
-    setDraftQueue(DEFAULT_COMBO_IDS);
-    motionPlayerRef.current.playQueue(DEFAULT_COMBO_IDS, { loop: motionPlayerRef.current.getState().loop });
+    setDraftQueue(VTB2401_DEFAULT_COMBO_IDS);
+    motionPlayerRef.current.playQueue(VTB2401_DEFAULT_COMBO_IDS, {
+      loop: motionPlayerRef.current.getState().loop,
+    });
     setMotionState(motionPlayerRef.current.getState());
   }, []);
 
@@ -711,264 +952,14 @@ export default function App() {
     [registerCustomClips]
   );
 
-  const refreshKimodoHealth = useCallback(async () => {
-    try {
-      const res = await fetch('/api/kimodo/health', { cache: 'no-cache' });
-      const ct = res.headers.get('content-type') || '';
-      if (!res.ok || !ct.includes('application/json')) {
-        setKimodoHealth(OFFLINE_KIMODO_HEALTH);
-        return;
-      }
-      const data = (await res.json()) as Partial<KimodoHealthResponse>;
-      if (data && typeof data.state === 'string' && VALID_KIMODO_STATES.has(data.state)) {
-        setKimodoHealth({ ...OFFLINE_KIMODO_HEALTH, ...data });
-      } else {
-        setKimodoHealth(OFFLINE_KIMODO_HEALTH);
-      }
-    } catch {
-      setKimodoHealth(OFFLINE_KIMODO_HEALTH);
-    }
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function initKimodo() {
-      await refreshKimodoHealth();
-      if (cancelled) return;
-
-      try {
-        const listRes = await fetch('/api/kimodo/motions', { cache: 'no-cache' });
-        const listCt = listRes.headers.get('content-type') || '';
-        if (!listRes.ok || !listCt.includes('application/json')) return;
-
-        const listData = (await listRes.json()) as
-          | KimodoSavedMotionMeta[]
-          | { motions?: KimodoSavedMotionMeta[] };
-        const items = Array.isArray(listData)
-          ? listData
-          : Array.isArray(listData?.motions)
-            ? listData.motions
-            : [];
-        if (cancelled || items.length === 0) return;
-
-        const promotedClips: MotionClip[] = [];
-        const draftEntries: KimodoDraftEntry[] = [];
-        for (const meta of items) {
-          if (cancelled || !meta?.id) continue;
-          try {
-            const motionRes = await fetch(
-              `/api/kimodo/motions/${encodeURIComponent(meta.id)}`,
-              { cache: 'no-cache' }
-            );
-            const motionCt = motionRes.headers.get('content-type') || '';
-            if (!motionRes.ok || !motionCt.includes('application/json')) continue;
-            const payload = (await motionRes.json()) as
-              | KimodoMotionPayload
-              | { motion?: KimodoMotionPayload };
-            const motionData =
-              payload && typeof payload === 'object' && 'motion' in payload && payload.motion
-                ? payload.motion
-                : payload;
-            const rawLabel = meta.name || meta.prompt || meta.id;
-            const cleanTitle = rawLabel.replace(/^Kimodo:\s*/i, '').trim() || rawLabel;
-            const motionPrompt =
-              motionData &&
-              typeof motionData === 'object' &&
-              'prompt' in motionData &&
-              typeof motionData.prompt === 'string'
-                ? motionData.prompt.trim()
-                : '';
-            const promptText = meta.prompt || motionPrompt || cleanTitle;
-            const seq = parseKimodoJson(motionData, cleanTitle);
-            const retargeted = attachKimodoFacialTracks(
-              retargetSkeletonToMotionClip(seq, manifestRef.current, KIMODO_RETARGET_OPTIONS),
-              promptText
-            );
-            const clip: MotionClip = {
-              ...retargeted,
-              id: meta.id.startsWith('kimodo_') ? meta.id : `kimodo_${meta.id}`,
-              name: cleanTitle,
-              nameZh: cleanTitle,
-            };
-            motionPlayerRef.current.registerClip(clip);
-            if (meta.promoted) {
-              promotedClips.push(clip);
-            } else {
-              draftEntries.push({
-                savedId: meta.id,
-                clip,
-                prompt: meta.prompt || cleanTitle,
-                createdAt: meta.createdAt || '',
-                frames: meta.frames || Math.round(clip.duration * 30),
-              });
-            }
-          } catch {
-            // Skip unreadable saved clip
-          }
-        }
-
-        if (!cancelled) {
-          if (promotedClips.length > 0) {
-            registerCustomClips(promotedClips);
-          }
-          if (draftEntries.length > 0) {
-            setKimodoDrafts(draftEntries);
-            setKimodoDraftRailOpen(true);
-          }
-        }
-      } catch {
-        // Server offline or Kimodo endpoints unavailable
-      }
-    }
-
-    void initKimodo();
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshKimodoHealth, registerCustomClips]);
-
-  const handleGenerateKimodo = useCallback(
-    async (req: KimodoGenerateRequest) => {
-      if (kimodoGeneratingRef.current) {
-        return { ok: false, error: '正在生成动作，请稍候…' };
-      }
-      kimodoGeneratingRef.current = true;
-      setKimodoGenerating(true);
-      try {
-        const res = await fetch('/api/kimodo/generate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(req),
-        });
-        const ct = res.headers.get('content-type') || '';
-        if (!ct.includes('application/json')) {
-          throw new Error(`Kimodo 服务未返回 JSON (HTTP ${res.status})`);
-        }
-        const data = (await res.json()) as Partial<KimodoGenerateResponse> & { error?: string };
-        if (!res.ok || !data.ok || !data.motion) {
-          throw new Error(data.error || `Kimodo 生成失败 (HTTP ${res.status})`);
-        }
-
-        const rawLabel = data.saved?.name || req.prompt.trim() || 'Kimodo Motion';
-        const cleanTitle = rawLabel.replace(/^Kimodo:\s*/i, '').trim() || rawLabel;
-        const promptText =
-          req.prompt.trim() || data.saved?.prompt || data.motion.prompt || cleanTitle;
-        const seq = parseKimodoJson(data.motion, cleanTitle);
-        const retargeted = attachKimodoFacialTracks(
-          retargetSkeletonToMotionClip(seq, manifestRef.current, KIMODO_RETARGET_OPTIONS),
-          promptText
-        );
-        const savedId = data.saved?.id || `local_${Date.now()}`;
-        const clip: MotionClip = {
-          ...retargeted,
-          id: savedId.startsWith('kimodo_') ? savedId : `kimodo_${savedId}`,
-          name: cleanTitle,
-          nameZh: cleanTitle,
-        };
-
-        // Preview immediately on stage, but stage in the right-side draft rail until confirmed via +
-        motionPlayerRef.current.registerClip(clip);
-        pinnedManualParamsRef.current = {};
-        motionPlayerRef.current.play(clip.id, {
-          loop: motionPlayerRef.current.getState().loop,
-        });
-        setMotionState(motionPlayerRef.current.getState());
-        setKimodoDrafts((prev) => [
-          {
-            savedId,
-            clip,
-            prompt: req.prompt.trim(),
-            createdAt: data.saved?.createdAt || new Date().toISOString(),
-            frames: data.saved?.frames || data.metrics?.frames || Math.round(clip.duration * 30),
-          },
-          ...prev.filter((item) => item.savedId !== savedId),
-        ]);
-        setKimodoDraftRailOpen(true);
-
-        if (data.metrics) {
-          setKimodoMetrics(data.metrics);
-        }
-        void refreshKimodoHealth();
-        return { ok: true, label: clip.nameZh, metrics: data.metrics };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-      } finally {
-        kimodoGeneratingRef.current = false;
-        setKimodoGenerating(false);
-      }
-    },
-    [refreshKimodoHealth]
-  );
-
-  const handlePromoteKimodoDraft = useCallback(
-    async (savedId: string) => {
-      const target = kimodoDrafts.find((d) => d.savedId === savedId);
-      if (!target) return;
-      try {
-        await fetch(`/api/kimodo/motions/${encodeURIComponent(savedId)}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ promoted: true, name: target.clip.nameZh }),
-        });
-      } catch {
-        // Still promote in local session if backend temporarily unavailable
-      }
-      registerCustomClips([target.clip]);
-      setKimodoDrafts((prev) => prev.filter((d) => d.savedId !== savedId));
-    },
-    [kimodoDrafts, registerCustomClips]
-  );
-
-  const handleDeleteKimodoDraft = useCallback(
-    async (savedId: string) => {
-      const target = kimodoDrafts.find((d) => d.savedId === savedId);
-      if (target && motionPlayerRef.current.getState().activeClipId === target.clip.id) {
-        motionPlayerRef.current.stop();
-        setMotionState(motionPlayerRef.current.getState());
-      }
-      setKimodoDrafts((prev) => prev.filter((d) => d.savedId !== savedId));
-      try {
-        await fetch(`/api/kimodo/motions/${encodeURIComponent(savedId)}`, { method: 'DELETE' });
-        void refreshKimodoHealth();
-      } catch {
-        // Ignore network failure on cleanup
-      }
-    },
-    [kimodoDrafts, refreshKimodoHealth]
-  );
-
-  const handleClearKimodoDrafts = useCallback(async () => {
-    const toDelete = [...kimodoDrafts];
-    const activeId = motionPlayerRef.current.getState().activeClipId;
-    if (activeId && toDelete.some((d) => d.clip.id === activeId)) {
+  const handleRemoveCustomMotion = useCallback((clipId: string) => {
+    if (motionPlayerRef.current.getState().activeClipId === clipId) {
       motionPlayerRef.current.stop();
       setMotionState(motionPlayerRef.current.getState());
     }
-    setKimodoDrafts([]);
-    await Promise.allSettled(
-      toDelete.map((d) =>
-        fetch(`/api/kimodo/motions/${encodeURIComponent(d.savedId)}`, { method: 'DELETE' })
-      )
-    );
-    void refreshKimodoHealth();
-  }, [kimodoDrafts, refreshKimodoHealth]);
-
-  const handleRemoveCustomMotion = useCallback(
-    (clipId: string) => {
-      if (motionPlayerRef.current.getState().activeClipId === clipId) {
-        motionPlayerRef.current.stop();
-        setMotionState(motionPlayerRef.current.getState());
-      }
-      setCustomMotions((prev) => prev.filter((c) => c.id !== clipId));
-      setDraftQueue((prev) => prev.filter((id) => id !== clipId));
-      const savedId = clipId.startsWith('kimodo_') ? clipId.slice('kimodo_'.length) : clipId;
-      void fetch(`/api/kimodo/motions/${encodeURIComponent(savedId)}`, { method: 'DELETE' })
-        .then(() => refreshKimodoHealth())
-        .catch(() => undefined);
-    },
-    [refreshKimodoHealth]
-  );
+    setCustomMotions((prev) => prev.filter((c) => c.id !== clipId));
+    setDraftQueue((prev) => prev.filter((id) => id !== clipId));
+  }, []);
 
   const handleImportMotionFiles = useCallback(
     async (files: FileList) => {
@@ -1061,40 +1052,6 @@ export default function App() {
     [registerAndPlayCustomClips]
   );
 
-  const handleLoadAiSample = useCallback(
-    async (kind: 'bvh' | 'arkit') => {
-      try {
-        if (kind === 'bvh') {
-          const res = await fetch('./samples/kimodo_upper_wave.bvh', { cache: 'no-cache' });
-          if (!res.ok) throw new Error(`加载 BVH 示例失败 (HTTP ${res.status})`);
-          const text = await res.text();
-          if (text.trimStart().startsWith('<')) {
-            throw new Error('未找到 BVH 示例文件 (./samples/kimodo_upper_wave.bvh)');
-          }
-          const seq = parseBvh(text, 'BVH 挥手示例');
-          const clip = retargetSkeletonToMotionClip(seq, manifestRef.current);
-          registerAndPlayCustomClips([clip]);
-          return { ok: true, label: clip.nameZh };
-        }
-
-        const res = await fetch('./samples/audio2face_arkit52_greeting.csv', {
-          cache: 'no-cache',
-        });
-        if (!res.ok) throw new Error(`加载 ARKit 示例失败 (HTTP ${res.status})`);
-        const text = await res.text();
-        if (text.trimStart().startsWith('<')) {
-          throw new Error('未找到 ARKit 示例文件 (./samples/audio2face_arkit52_greeting.csv)');
-        }
-        const clip = parseAudio2FaceCsv(text, 'ARKit 问候示例');
-        registerAndPlayCustomClips([clip]);
-        return { ok: true, label: clip.nameZh };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    },
-    [registerAndPlayCustomClips]
-  );
-
   const handleReset = useCallback(() => {
     const def = createDefaultParams();
     paramsRef.current = def;
@@ -1106,6 +1063,9 @@ export default function App() {
     setSoloPartId(null);
     motionPlayerRef.current.stop();
     setMotionState(motionPlayerRef.current.getState());
+    const stoppedLipSync = lipSyncRef.current.stop();
+    setLipSyncStatus(stoppedLipSync);
+    lipSyncPanelRef.current?.resetVisual();
     physicsRef.current.reset();
     setRenderOptions((o) => ({ ...o, zoom: 0.94, panX: 0, panY: 0, explode: 0 }));
     if (manifest) {
@@ -1114,6 +1074,33 @@ export default function App() {
       setPartStates(next);
     }
   }, [manifest]);
+
+  const handleToggleLipSyncMic = useCallback(async () => {
+    if (lipSyncRef.current.getStatusSnapshot().mode === 'mic') {
+      const next = lipSyncRef.current.stop();
+      setLipSyncStatus(next);
+      lipSyncPanelRef.current?.resetVisual();
+      return;
+    }
+    const next = await lipSyncRef.current.startMicrophone();
+    setLipSyncStatus(next);
+  }, []);
+
+  const handleLoadLipSyncAudio = useCallback(async (file: File) => {
+    const next = await lipSyncRef.current.startAudioFile(file);
+    setLipSyncStatus(next);
+  }, []);
+
+  const handleStopLipSync = useCallback(() => {
+    const next = lipSyncRef.current.stop();
+    setLipSyncStatus(next);
+    lipSyncPanelRef.current?.resetVisual();
+  }, []);
+
+  const handleLipSyncSensitivityChange = useCallback((value: number) => {
+    lipSyncRef.current.setSensitivity(value);
+    setLipSyncStatus(lipSyncRef.current.getStatus());
+  }, []);
 
   const syncHistoryState = useCallback(() => {
     const uLen = undoStackRef.current.length;
@@ -1912,6 +1899,152 @@ export default function App() {
     applyTreeSnapshot(nextTree, false);
   }, [pushUndoSnapshot, applyTreeSnapshot]);
 
+  const handleChangeParamXY = useCallback(
+    (paramX: ParamId, valX: number, paramY: ParamId, valY: number) => {
+      if (motionPlayerRef.current.getState().playing) {
+        motionPlayerRef.current.stop();
+        setMotionState(motionPlayerRef.current.getState());
+      }
+      targetExprRef.current = null;
+      if (modeRef.current !== 'manual') {
+        modeRef.current = 'manual';
+        setMode('manual');
+      }
+
+      const nextPinned = { ...pinnedManualParamsRef.current };
+      if (isPhysicsOrAutoParam(paramX)) nextPinned[paramX] = valX;
+      else delete nextPinned[paramX];
+      if (isPhysicsOrAutoParam(paramY)) nextPinned[paramY] = valY;
+      else delete nextPinned[paramY];
+      pinnedManualParamsRef.current = nextPinned;
+
+      const patch: Partial<ParamValues> = { [paramX]: valX, [paramY]: valY };
+      const merged: ParamValues = { ...paramsRef.current, ...patch };
+      paramsRef.current = merged;
+      liveParamsRef.current = { ...liveParamsRef.current, ...patch };
+      setParams(merged);
+
+      rendererRef.current?.render(liveParamsRef.current, renderOptionsRef.current);
+      stageRef.current?.syncOverlay();
+    },
+    []
+  );
+
+  const handleSynthesize4Corners = useCallback(
+    (
+      target:
+        | { kind: 'deformer'; deformerId: string; bindingIndex: number }
+        | { kind: 'mesh'; partId: string; bindingIndex: number }
+    ) => {
+      const curTree = deformerTreeRef.current;
+      if (!curTree) return;
+      const result =
+        target.kind === 'deformer'
+          ? synthesize4CornersOnDeformerBinding(curTree, target.deformerId, target.bindingIndex)
+          : synthesize4CornersOnMeshBinding(curTree, target.partId, target.bindingIndex);
+      if (result.updatedCorners <= 0) return;
+      pushUndoSnapshot(cloneDeformerTree(curTree));
+      applyTreeSnapshot(result.tree, false);
+    },
+    [pushUndoSnapshot, applyTreeSnapshot]
+  );
+
+  const handleToggleGlobalGlue = useCallback(() => {
+    setRenderOptions((o) => ({ ...o, enableGlue: o.enableGlue === false ? true : false }));
+  }, []);
+
+  const handleToggleGlue = useCallback(
+    (glueId: string) => {
+      const curTree = deformerTreeRef.current;
+      if (!curTree) return;
+      pushUndoSnapshot(cloneDeformerTree(curTree));
+      const nextTree = toggleGlueBinding(curTree, glueId);
+      applyTreeSnapshot(nextTree, false);
+    },
+    [pushUndoSnapshot, applyTreeSnapshot]
+  );
+
+  const handleSetGlueIntensity = useCallback(
+    (glueId: string, intensity: number) => {
+      const curTree = deformerTreeRef.current;
+      if (!curTree) return;
+      consumeGestureUndoIfPending();
+      const nextTree = setGlueIntensity(curTree, glueId, intensity);
+      applyTreeSnapshot(nextTree, false);
+    },
+    [consumeGestureUndoIfPending, applyTreeSnapshot]
+  );
+
+  const handleAddGlue = useCallback(
+    (partAId: string, partBId: string): { ok: boolean; message?: string } => {
+      const curTree = deformerTreeRef.current;
+      const curManifest = manifestRef.current;
+      if (!curTree || !curManifest) return { ok: false, message: '模型未就绪' };
+      const partA = curManifest.parts.find((p) => p.id === partAId);
+      const partB = curManifest.parts.find((p) => p.id === partBId);
+      if (!partA || !partB) return { ok: false, message: '未找到所选部件' };
+      const glue = autoBuildGlueBinding(partA, partB);
+      if (!glue) {
+        return { ok: false, message: '两部件边缘顶点距离超过 28px，未找到相邻接缝' };
+      }
+      pushUndoSnapshot(cloneDeformerTree(curTree));
+      const nextTree = addOrReplaceGlueBinding(curTree, glue);
+      applyTreeSnapshot(nextTree, false);
+      return { ok: true, message: `已创建 ${glue.pairs.length} 对接缝顶点` };
+    },
+    [pushUndoSnapshot, applyTreeSnapshot]
+  );
+
+  const handleRemoveGlue = useCallback(
+    (glueId: string) => {
+      const curTree = deformerTreeRef.current;
+      if (!curTree) return;
+      pushUndoSnapshot(cloneDeformerTree(curTree));
+      const nextTree = removeGlueBinding(curTree, glueId);
+      applyTreeSnapshot(nextTree, false);
+    },
+    [pushUndoSnapshot, applyTreeSnapshot]
+  );
+
+  const handleChangeGroupTint = useCallback((scope: PartTintScope, tint: PartColorTint) => {
+    setRenderOptions((o) => {
+      const nextGroupTints = { ...(o.groupTints ?? {}) };
+      if (!tint.multiplyColor && !tint.screenColor) {
+        delete nextGroupTints[scope];
+      } else {
+        nextGroupTints[scope] = tint;
+      }
+      return { ...o, groupTints: nextGroupTints };
+    });
+  }, []);
+
+  const handleResetGroupTints = useCallback(() => {
+    setRenderOptions((o) => ({ ...o, groupTints: {} }));
+  }, []);
+
+  const handleSetPartColorTint = useCallback(
+    (partId: string, tint: PartColorTint) => {
+      const curTree = deformerTreeRef.current;
+      if (!curTree) return;
+      consumeGestureUndoIfPending();
+      const nextTree = setArtMeshColorTint(curTree, partId, tint);
+      applyTreeSnapshot(nextTree, false);
+    },
+    [consumeGestureUndoIfPending, applyTreeSnapshot]
+  );
+
+  const handleResetAllPartColorTints = useCallback(() => {
+    const curTree = deformerTreeRef.current;
+    if (!curTree) return;
+    const hasAny = curTree.artMeshes.some(
+      (m) => m.multiplyColor !== undefined || m.screenColor !== undefined
+    );
+    if (!hasAny) return;
+    pushUndoSnapshot(cloneDeformerTree(curTree));
+    const nextTree = resetAllArtMeshColorTints(curTree);
+    applyTreeSnapshot(nextTree, false);
+  }, [pushUndoSnapshot, applyTreeSnapshot]);
+
   const handleExportRigJson = useCallback(() => {
     if (!manifest || !deformerTreeRef.current) return;
     const orderMap = getPartDrawOrderMap(deformerTreeRef.current, manifest.parts);
@@ -1933,6 +2066,91 @@ export default function App() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, [manifest]);
+
+  const showExportToast = useCallback((kind: 'ok' | 'err', text: string) => {
+    setExportToast({ kind, text });
+    if (exportToastTimerRef.current !== null) {
+      window.clearTimeout(exportToastTimerRef.current);
+    }
+    exportToastTimerRef.current = window.setTimeout(() => {
+      setExportToast(null);
+      exportToastTimerRef.current = null;
+    }, 5200);
+  }, []);
+
+  const handSwapParts = useMemo(
+    () => (manifest?.parts ?? []).filter((p) => Boolean(p.handSwap)),
+    [manifest]
+  );
+
+  const handleExportCubismZip = useCallback(
+    async (version: Moc3TargetVersion) => {
+      if (!manifest) return;
+      setExportToast(null);
+      setExportingLabel(`导出 Cubism ${version}...`);
+      try {
+        // When an AI hand-swap is currently previewed on stage, restore default arms for neutral rest pose
+        // so the exported VTS .moc3 loads with default arms visible and toggles swaps via .exp3.json hotkeys.
+        const exportPartStates: Record<string, { visible: boolean; opacity: number }> = { ...partStates };
+        if (activeHandSwapId) {
+          const armAll = new Set<string>([...DEFAULT_ARM_PART_IDS_L, ...DEFAULT_ARM_PART_IDS_R]);
+          for (const p of manifest.parts) {
+            if (armAll.has(p.id)) {
+              exportPartStates[p.id] = {
+                visible: p.visible,
+                opacity: exportPartStates[p.id]?.opacity ?? p.opacity,
+              };
+            }
+          }
+        }
+        const res = await exportCubism4ZipInBrowser(manifest, activeRigUrl, {
+          version,
+          maxAtlasSize: 2048,
+          deformerTree: deformerTreeRef.current,
+          physicsConfig: physicsConfigRef.current,
+          partStates: exportPartStates,
+          groupTints: renderOptionsRef.current.groupTints,
+          includeGlues: renderOptionsRef.current.enableGlue ?? true,
+          expressions: EXPRESSION_PRESETS,
+          motions: allMotions,
+          includeVtubeJson: false,
+          onProgress: (stage) => setExportingLabel(stage),
+        });
+        showExportToast(
+          'ok',
+          `已导出 ${res.zipFileName}（${res.mocStats.artMeshes} 部件 · ${res.mocStats.deformers} 变形器 · ${res.atlasPageCount} 图集）`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showExportToast('err', `Cubism 导出失败：${msg}`);
+      } finally {
+        setExportingLabel(null);
+      }
+    },
+    [manifest, activeRigUrl, partStates, activeHandSwapId, allMotions, showExportToast]
+  );
+
+  const handleExportPsd = useCallback(async () => {
+    if (!manifest) return;
+    setExportToast(null);
+    setExportingLabel('导出分层 PSD...');
+    try {
+      const res = await exportLayeredPsdInBrowser(manifest, activeRigUrl, {
+        deformerTree: deformerTreeRef.current,
+        partStates,
+        onProgress: (stage) => setExportingLabel(stage),
+      });
+      showExportToast(
+        'ok',
+        `已导出 ${res.fileName}（${res.layerCount} 图层 · ${(res.byteLength / 1024 / 1024).toFixed(2)} MB）`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showExportToast('err', `PSD 导出失败：${msg}`);
+    } finally {
+      setExportingLabel(null);
+    }
+  }, [manifest, activeRigUrl, partStates, showExportToast]);
 
   const handleSnapshot = useCallback(() => {
     const url = rendererRef.current?.captureSnapshot();
@@ -1979,6 +2197,263 @@ export default function App() {
     [activeRigUrl, currentModelId, models, view]
   );
 
+  const handleSelectHandSwap = useCallback(
+    (partId: string | null) => {
+      if (!manifest) return;
+      const targetPart = partId
+        ? manifest.parts.find((p) => p.id === partId && p.handSwap)
+        : undefined;
+      const side = targetPart?.handSwap?.side;
+      const hideL = side === 'left' || side === 'both';
+      const hideR = side === 'right' || side === 'both';
+      const armLSet = new Set<string>(DEFAULT_ARM_PART_IDS_L);
+      const armRSet = new Set<string>(DEFAULT_ARM_PART_IDS_R);
+
+      setActiveHandSwapId(targetPart ? targetPart.id : null);
+      try {
+        const key = `nb3_active_hand_swap:${currentModelIdRef.current || 'default'}`;
+        if (targetPart) window.sessionStorage.setItem(key, targetPart.id);
+        else window.sessionStorage.removeItem(key);
+      } catch {
+        // ignore storage errors
+      }
+      setPartStates((prev) => {
+        const next = { ...prev };
+        for (const p of manifest.parts) {
+          const cur = prev[p.id] ?? { visible: p.visible, opacity: p.opacity };
+          if (p.handSwap) {
+            next[p.id] = { visible: Boolean(targetPart && p.id === targetPart.id), opacity: cur.opacity || 1 };
+          } else if (armLSet.has(p.id)) {
+            next[p.id] = { visible: hideL ? false : p.visible, opacity: cur.opacity };
+          } else if (armRSet.has(p.id)) {
+            next[p.id] = { visible: hideR ? false : p.visible, opacity: cur.opacity };
+          }
+        }
+        return next;
+      });
+    },
+    [manifest]
+  );
+
+  const handleGenerateHandSwap = useCallback(
+    async (req: { side: HandSwapSide; label: string; prompt: string }) => {
+      if (!serverOnlineRef.current) {
+        return { ok: false, error: '本地后端未连接，请先启动 npm run studio 或 npm run server。' };
+      }
+      const modelId = currentModelIdRef.current || 'default';
+      setHandSwapGenerating(true);
+      try {
+        let cachedApiKey = '';
+        try {
+          cachedApiKey = window.sessionStorage.getItem('nb3_api_key') || '';
+        } catch {
+          // ignore storage access issues
+        }
+        const resp = await fetch(`/api/models/${encodeURIComponent(modelId)}/hand-swap`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            side: req.side,
+            label: req.label,
+            prompt: req.prompt,
+            ...(cachedApiKey ? { apiKey: cachedApiKey } : {}),
+          }),
+        });
+        const contentType = resp.headers.get('content-type') || '';
+        const payload = contentType.includes('application/json') ? await resp.json() : null;
+        if (!resp.ok || !payload?.ok) {
+          return {
+            ok: false,
+            error:
+              payload?.error ||
+              (resp.status === 404
+                ? '未检测到换手接口，请重启 npm run server / npm run studio 后重试。'
+                : `HTTP ${resp.status}`),
+          };
+        }
+        const newPart = payload.part as Live2DPartMeta | undefined;
+        const newArtMesh = payload.artMesh;
+        const newDeformer = payload.deformer as DeformerNode | undefined;
+        const imageUrl = typeof payload.imageUrl === 'string' ? payload.imageUrl : '';
+        if (!newPart?.id) {
+          return { ok: false, error: '服务端返回数据缺失新道具部件信息' };
+        }
+        const livePart: Live2DPartMeta = {
+          ...newPart,
+          src: imageUrl ? `${imageUrl}?t=${Date.now()}` : newPart.src,
+        };
+
+        // Incrementally upload ONLY the single new texture & deformer into WebGL2 — zero blank flash!
+        if (rendererRef.current) {
+          await rendererRef.current.upsertPart(livePart, newArtMesh, newDeformer);
+        }
+
+        const curManifest = manifestRef.current;
+        if (curManifest) {
+          const nextParts = [...curManifest.parts.filter((p) => p.id !== livePart.id), livePart];
+          const nextManifest: RigManifest = { ...curManifest, parts: nextParts };
+          manifestRef.current = nextManifest;
+          setManifest(nextManifest);
+
+          if (deformerTreeRef.current && (newArtMesh || newDeformer)) {
+            const nextDeformers = newDeformer
+              ? [
+                  ...deformerTreeRef.current.deformers.filter((d) => d.id !== newDeformer.id),
+                  newDeformer,
+                ]
+              : deformerTreeRef.current.deformers;
+            const nextMeshes = newArtMesh
+              ? [
+                  ...deformerTreeRef.current.artMeshes.filter((m) => m.partId !== livePart.id),
+                  newArtMesh,
+                ]
+              : deformerTreeRef.current.artMeshes;
+            const nextTree: DeformerTree = {
+              ...deformerTreeRef.current,
+              deformers: nextDeformers,
+              artMeshes: nextMeshes,
+            };
+            deformerTreeRef.current = nextTree;
+            if (initialDeformerTreeRef.current) {
+              initialDeformerTreeRef.current = {
+                ...initialDeformerTreeRef.current,
+                deformers: newDeformer
+                  ? [
+                      ...initialDeformerTreeRef.current.deformers.filter(
+                        (d) => d.id !== newDeformer.id
+                      ),
+                      newDeformer,
+                    ]
+                  : initialDeformerTreeRef.current.deformers,
+                artMeshes: newArtMesh
+                  ? [
+                      ...initialDeformerTreeRef.current.artMeshes.filter(
+                        (m) => m.partId !== livePart.id
+                      ),
+                      newArtMesh,
+                    ]
+                  : initialDeformerTreeRef.current.artMeshes,
+              };
+            }
+            setDeformerTree(nextTree);
+            setDeformerTreeVersion((v) => v + 1);
+          }
+
+          // Direct instant toggle ON (replaces default arm(s))
+          const side = livePart.handSwap?.side ?? req.side;
+          const hideL = side === 'left' || side === 'both';
+          const hideR = side === 'right' || side === 'both';
+          const armLSet = new Set<string>(DEFAULT_ARM_PART_IDS_L);
+          const armRSet = new Set<string>(DEFAULT_ARM_PART_IDS_R);
+          setActiveHandSwapId(livePart.id);
+          try {
+            window.sessionStorage.setItem(`nb3_active_hand_swap:${modelId}`, livePart.id);
+          } catch {
+            // ignore storage errors
+          }
+          setPartStates((prev) => {
+            const next: Record<string, { visible: boolean; opacity: number }> = { ...prev };
+            for (const p of nextParts) {
+              const cur = prev[p.id] ?? { visible: p.visible, opacity: p.opacity };
+              if (p.handSwap) {
+                next[p.id] = { visible: p.id === livePart.id, opacity: cur.opacity || 1 };
+              } else if (armLSet.has(p.id)) {
+                next[p.id] = { visible: hideL ? false : p.visible, opacity: cur.opacity };
+              } else if (armRSet.has(p.id)) {
+                next[p.id] = { visible: hideR ? false : p.visible, opacity: cur.opacity };
+              }
+            }
+            rendererRef.current?.updatePartState(next);
+            return next;
+          });
+        }
+        return {
+          ok: true,
+          label: livePart.handSwap?.label || req.label,
+        };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      } finally {
+        setHandSwapGenerating(false);
+      }
+    },
+    []
+  );
+
+  const handleDeleteHandSwap = useCallback(async (partId: string) => {
+    if (!serverOnlineRef.current) {
+      return { ok: false, error: '本地后端未连接' };
+    }
+    const modelId = currentModelIdRef.current || 'default';
+    try {
+      const resp = await fetch(
+        `/api/models/${encodeURIComponent(modelId)}/hand-swap/${encodeURIComponent(partId)}`,
+        { method: 'DELETE' }
+      );
+      const contentType = resp.headers.get('content-type') || '';
+      const payload = contentType.includes('application/json') ? await resp.json() : null;
+      if (!resp.ok || !payload?.ok) {
+        return { ok: false, error: payload?.error || `HTTP ${resp.status}` };
+      }
+
+      const targetMeta = manifestRef.current?.parts.find((p) => p.id === partId);
+      const dropDefId = targetMeta?.handSwap?.deformerId || `D_swap_${partId}`;
+      rendererRef.current?.removePart(partId, dropDefId);
+      const curManifest = manifestRef.current;
+      if (curManifest) {
+        const nextParts = curManifest.parts.filter((p) => p.id !== partId);
+        const nextManifest: RigManifest = { ...curManifest, parts: nextParts };
+        manifestRef.current = nextManifest;
+        setManifest(nextManifest);
+
+        if (deformerTreeRef.current) {
+          const nextTree: DeformerTree = {
+            ...deformerTreeRef.current,
+            deformers: deformerTreeRef.current.deformers.filter((d) => d.id !== dropDefId),
+            artMeshes: deformerTreeRef.current.artMeshes.filter((m) => m.partId !== partId),
+          };
+          deformerTreeRef.current = nextTree;
+          if (initialDeformerTreeRef.current) {
+            initialDeformerTreeRef.current = {
+              ...initialDeformerTreeRef.current,
+              deformers: initialDeformerTreeRef.current.deformers.filter((d) => d.id !== dropDefId),
+              artMeshes: initialDeformerTreeRef.current.artMeshes.filter((m) => m.partId !== partId),
+            };
+          }
+          setDeformerTree(nextTree);
+          setDeformerTreeVersion((v) => v + 1);
+        }
+
+        const wasActive = activeHandSwapIdRef.current === partId;
+        if (wasActive) {
+          setActiveHandSwapId(null);
+          try {
+            window.sessionStorage.removeItem(`nb3_active_hand_swap:${modelId}`);
+          } catch {
+            // ignore storage errors
+          }
+        }
+        const armAll = new Set<string>([...DEFAULT_ARM_PART_IDS_L, ...DEFAULT_ARM_PART_IDS_R]);
+        setPartStates((prev) => {
+          const next = { ...prev };
+          delete next[partId];
+          if (wasActive) {
+            for (const p of nextParts) {
+              if (armAll.has(p.id)) {
+                next[p.id] = { visible: p.visible, opacity: next[p.id]?.opacity ?? p.opacity };
+              }
+            }
+          }
+          rendererRef.current?.updatePartState(next);
+          return next;
+        });
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }, []);
+
   const activeExprObj = useMemo(
     () => EXPRESSION_PRESETS.find((e) => e.id === activeExpr) ?? EXPRESSION_PRESETS[0],
     [activeExpr]
@@ -1987,11 +2462,9 @@ export default function App() {
   const activeMotionObj = useMemo(
     () =>
       motionState.activeClipId
-        ? allMotions.find((m) => m.id === motionState.activeClipId) ??
-          kimodoDrafts.find((d) => d.clip.id === motionState.activeClipId)?.clip ??
-          null
+        ? allMotions.find((m) => m.id === motionState.activeClipId) ?? null
         : null,
-    [motionState.activeClipId, allMotions, kimodoDrafts]
+    [motionState.activeClipId, allMotions]
   );
 
   const bgClass = useMemo(() => {
@@ -2013,6 +2486,24 @@ export default function App() {
     () => PARAM_DEFINITIONS.filter((d) => d.group === activeParamGroup),
     [activeParamGroup]
   );
+
+  const selectedTargetId = useMemo(
+    () =>
+      selection?.kind === 'deformer'
+        ? selection.id
+        : selection?.kind === 'mesh'
+          ? selection.partId
+          : null,
+    [selection]
+  );
+
+  const paramMarkersMap = useMemo(() => {
+    const map = new Map<ParamId, number[]>();
+    for (const def of visibleParams) {
+      map.set(def.id, getParamKeyformMarkers(deformerTree, def.id, selectedTargetId));
+    }
+    return map;
+  }, [visibleParams, deformerTree, deformerTreeVersion, selectedTargetId]);
 
   return (
     <div className="flex flex-col w-screen h-screen overflow-hidden bg-paper text-[var(--ink)] select-none">
@@ -2069,24 +2560,26 @@ export default function App() {
             onDeleteModel={handleDeleteModel}
             onOpenDecompose={() => setView('decompose')}
           />
-          {activeModel?.zipUrl && (
-            <a
-              href={activeModel.zipUrl}
-              className="hidden lg:inline-flex h-8 px-2.5 border border-[var(--line)] text-[11px] text-[var(--ink)] hover:border-[var(--ink)] items-center whitespace-nowrap transition-colors"
-            >
-              ZIP
-            </a>
-          )}
+          <ExportMenu
+            disabled={!manifest}
+            exportingLabel={exportingLabel}
+            lastToast={exportToast}
+            legacyZipUrl={activeModel?.zipUrl}
+            onExportCubismZip={handleExportCubismZip}
+            onExportPsd={handleExportPsd}
+            onExportRigJson={handleExportRigJson}
+          />
         </div>
 
         {/* Right: Tracking Mode + Primary Upload CTA + FPS */}
         <div className="flex items-center gap-2.5 shrink-0">
-          <div className="hidden sm:grid grid-cols-3 border border-[var(--line)]">
+          <div className="hidden sm:grid grid-cols-4 border border-[var(--line)]">
             {(
               [
                 { id: 'cursor', label: '跟随' },
                 { id: 'demo', label: '演示' },
                 { id: 'manual', label: '手动' },
+                { id: 'webcam', label: '面捕' },
               ] as const
             ).map(({ id, label }, idx) => (
               <button
@@ -2168,7 +2661,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Built-in & Imported Cubism / AI Motions + Sequence Queue */}
+              {/* Built-in & Imported Cubism Motions + Sequence Queue */}
               <MotionPanel
                 motions={allMotions}
                 playback={motionState}
@@ -2182,16 +2675,18 @@ export default function App() {
                 onRemoveFromQueue={handleRemoveFromQueue}
                 onClearQueue={handleClearQueue}
                 onImportMotionFiles={handleImportMotionFiles}
-                onLoadAiSample={handleLoadAiSample}
-                kimodoHealth={kimodoHealth}
-                kimodoGenerating={kimodoGenerating}
-                kimodoMetrics={kimodoMetrics}
-                kimodoDraftCount={kimodoDrafts.length}
-                kimodoDraftRailOpen={kimodoDraftRailOpen}
-                onToggleKimodoDraftRail={() => setKimodoDraftRailOpen((v) => !v)}
                 onRemoveCustomMotion={handleRemoveCustomMotion}
-                onRefreshKimodoHealth={refreshKimodoHealth}
-                onGenerateKimodo={handleGenerateKimodo}
+              />
+
+              {/* AI Handheld Props (Direct Instant Toggle, VTB-LIVE-2401 handle/mic pattern) */}
+              <HandSwapPanel
+                handSwapParts={handSwapParts}
+                activePropSwapId={activeHandSwapId}
+                serverOnline={serverOnline}
+                generating={handSwapGenerating}
+                onSelectPropSwap={handleSelectHandSwap}
+                onGenerateSwap={handleGenerateHandSwap}
+                onDeleteSwap={handleDeleteHandSwap}
               />
 
               {/* AIUEO Mouth */}
@@ -2219,6 +2714,25 @@ export default function App() {
                   })}
                 </div>
               </div>
+
+              {/* Real-Time Audio / Mic Lip Sync */}
+              <LipSyncPanel
+                ref={lipSyncPanelRef}
+                status={lipSyncStatus}
+                suspendedReason={
+                  motionState.playing
+                    ? '动作播放中'
+                    : activeExpr !== 'default'
+                      ? `预设「${activeExprObj.nameZh}」`
+                      : activeVowel !== 'REST'
+                        ? `口型「${activeVowel}」`
+                        : null
+                }
+                onToggleMic={handleToggleLipSyncMic}
+                onLoadAudioFile={handleLoadLipSyncAudio}
+                onStop={handleStopLipSync}
+                onSensitivityChange={handleLipSyncSensitivityChange}
+              />
 
               {/* Exploded Parts Slider */}
               <div className="pt-2 border-t border-[var(--line)]">
@@ -2254,20 +2768,6 @@ export default function App() {
               </div>
             </div>
           </aside>
-        )}
-
-        {/* KIMODO STAGING RAIL (Directly to the right of the left panel / Kimodo generator) */}
-        {view === 'stage' && leftPanelOpen && kimodoDraftRailOpen && (
-          <KimodoDraftRail
-            drafts={kimodoDrafts}
-            playback={motionState}
-            generating={kimodoGenerating}
-            onPreview={handlePlayMotion}
-            onPromote={handlePromoteKimodoDraft}
-            onDelete={handleDeleteKimodoDraft}
-            onClearAll={handleClearKimodoDrafts}
-            onClose={() => setKimodoDraftRailOpen(false)}
-          />
         )}
 
         {/* CENTER WORKSPACE (Flex-1 — Guaranteed zero overlap with left/right sidebars!) */}
@@ -2310,6 +2810,71 @@ export default function App() {
             onPrepareMeshBrushStroke={handlePrepareMeshBrushStroke}
             onApplyMeshBrushStroke={handleApplyMeshBrushStroke}
           />
+
+          {mode === 'webcam' && (
+            <WebcamTrackerOverlay
+              ref={webcamOverlayRef}
+              status={webcamStatus}
+              headOnly={webcamHeadOnly}
+              suspendedReason={
+                motionState.playing
+                  ? '动作播放中'
+                  : activeExpr !== 'default'
+                    ? `预设「${activeExprObj.nameZh}」`
+                    : activeVowel !== 'REST'
+                      ? `口型「${activeVowel}」`
+                      : null
+              }
+              onResumeFromSuspend={() => {
+                motionPlayerRef.current.stop();
+                setMotionState(motionPlayerRef.current.getState());
+                applyExpression('default');
+              }}
+              onAttachVideo={(el) => webcamTrackerRef.current.attachPreviewVideo(el)}
+              onCalibrate={() => {
+                webcamTrackerRef.current.calibrate();
+                setWebcamStatus(webcamTrackerRef.current.getStatus());
+              }}
+              onToggleMirror={() => {
+                const next = !webcamTrackerRef.current.getStatus().mirrored;
+                webcamTrackerRef.current.setMirrored(next);
+                setWebcamStatus(webcamTrackerRef.current.getStatus());
+              }}
+              onToggleHeadOnly={() => {
+                const nextHeadOnly = !webcamHeadOnlyRef.current;
+                setWebcamHeadOnly(nextHeadOnly);
+                void webcamTrackerRef.current
+                  .setHeadOnly(nextHeadOnly)
+                  .then((st) => setWebcamStatus(st));
+              }}
+              onSelectDelegate={(pref) => {
+                setWebcamStatus({
+                  ...webcamTrackerRef.current.getStatus(),
+                  preferredDelegate: pref,
+                  switchingBackend: true,
+                });
+                void webcamTrackerRef.current
+                  .setDelegatePreference(pref)
+                  .then((st) => setWebcamStatus(st));
+              }}
+              onSelectFilterPreset={(preset) => {
+                webcamTrackerRef.current.setFilterPreset(preset);
+                setWebcamStatus(webcamTrackerRef.current.getStatus());
+              }}
+              onSensitivityChange={(val) => {
+                webcamTrackerRef.current.setSensitivity(val);
+                setWebcamStatus(webcamTrackerRef.current.getStatus());
+              }}
+              onStop={() => {
+                setWebcamStatus(webcamTrackerRef.current.stop());
+                setMode('cursor');
+              }}
+              onRetry={() => {
+                setWebcamStatus({ ...webcamTrackerRef.current.getStatus(), mode: 'loading', error: null });
+                void webcamTrackerRef.current.start().then((st) => setWebcamStatus(st));
+              }}
+            />
+          )}
 
           {/* Top-Left Minimal Sliding Title + Left Panel Re-open Button */}
           <div className="absolute top-5 left-5 z-10 flex items-start gap-3">
@@ -2564,6 +3129,7 @@ export default function App() {
                         step={def.step}
                         value={val}
                         disabled={def.readOnlyPhysics}
+                        markers={paramMarkersMap.get(def.id)}
                         onDoubleClick={() => !def.readOnlyPhysics && updateSingleParam(def.id, def.defaultValue)}
                         onChange={(nextVal) => {
                           if (mode !== 'manual' && def.group === 'head') setMode('manual');
@@ -2581,10 +3147,13 @@ export default function App() {
           {inspectorTab === 'layers' && (
             <LayersPanel
               tree={deformerTree}
+              deformerTree={deformerTree}
               parts={manifest?.parts ?? []}
               treeVersion={deformerTreeVersion}
               partStates={partStates}
               soloPartId={soloPartId}
+              effectiveDrawOrders={effectiveDrawOrders}
+              groupTints={renderOptions.groupTints}
               canUndo={canUndo}
               canRedo={canRedo}
               isDirty={isDeformerDirty}
@@ -2610,6 +3179,12 @@ export default function App() {
               onReorderLayer={handleReorderPartDrawOrder}
               onSetLayerOrder={handleSetPartDrawOrder}
               onResetLayerOrders={handleResetLayerOrders}
+              onChangeGroupTint={handleChangeGroupTint}
+              onResetGroupTints={handleResetGroupTints}
+              onChangePartColorTint={handleSetPartColorTint}
+              onResetAllPartColorTints={handleResetAllPartColorTints}
+              onBeginGestureUndo={handleBeginGestureUndo}
+              onEndGestureUndo={handleEndGestureUndo}
               onUndo={handleUndo}
               onRedo={handleRedo}
               onSaveToDisk={handleSaveDeformerTreeToDisk}
@@ -2730,6 +3305,14 @@ export default function App() {
               onResetCurrentKeyform={handleResetCurrentKeyform}
               onResetAllDeformers={handleResetAllDeformers}
               onExportRigJson={handleExportRigJson}
+              enableGlue={renderOptions.enableGlue !== false}
+              onToggleGlobalGlue={handleToggleGlobalGlue}
+              onToggleGlue={handleToggleGlue}
+              onSetGlueIntensity={handleSetGlueIntensity}
+              onAddGlue={handleAddGlue}
+              onRemoveGlue={handleRemoveGlue}
+              onChangeParamXY={handleChangeParamXY}
+              onSynthesize4Corners={handleSynthesize4Corners}
             />
           )}
         </aside>

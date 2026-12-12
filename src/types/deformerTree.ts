@@ -136,6 +136,37 @@ export interface ArtMeshSkinning {
   boneWeights: number[];
 }
 
+/** Cubism 4.2 Multiply / Screen color tint (normalized 0..1 RGBA; alpha = blend strength). */
+export interface PartColorTint {
+  /** Multiply color RGB (default [1, 1, 1] = identity) + blend strength A (0..1) */
+  multiplyColor?: [number, number, number, number];
+  /** Screen color RGB (default [0, 0, 0] = identity) + blend strength A (0..1) */
+  screenColor?: [number, number, number, number];
+}
+
+/** Paired boundary vertex binding between two ArtMeshes (Cubism Glue). */
+export interface GlueVertexPair {
+  /** Flat vertex index in partA's mesh grid */
+  vertexA: number;
+  /** Flat vertex index in partB's mesh grid */
+  vertexB: number;
+  /** Weight for partA in [0, 1]; partB uses (1 - weightA). 0.5 = midpoint, 0 = lock A to B, 1 = lock B to A */
+  weightA: number;
+}
+
+/** Seam-locking Glue binding connecting adjacent ArtMeshes so joints/necklines never split. */
+export interface GlueBinding {
+  id: string;
+  name: string;
+  nameZh?: string;
+  partA: string;
+  partB: string;
+  /** Seam binding intensity in [0, 1] (0 = off, 1 = full lock) */
+  intensity: number;
+  enabled?: boolean;
+  pairs: GlueVertexPair[];
+}
+
 export interface ArtMeshNode {
   partId: string;
   parentDeformerId: string | null;
@@ -144,6 +175,10 @@ export interface ArtMeshNode {
   pivot?: [number, number];
   /** Optional multi-bone Linear Blend Skinning (LBS) weights referencing RotationDeformers */
   skinning?: ArtMeshSkinning;
+  /** Optional Cubism 4.2 per-part Multiply color [r,g,b,strength] (default identity [1,1,1,1]) */
+  multiplyColor?: [number, number, number, number];
+  /** Optional Cubism 4.2 per-part Screen color [r,g,b,strength] (default identity [0,0,0,1]) */
+  screenColor?: [number, number, number, number];
   bindings: MeshParamBinding[];
 }
 
@@ -151,4 +186,6 @@ export interface DeformerTree {
   version: '2.0';
   deformers: DeformerNode[];
   artMeshes: ArtMeshNode[];
+  /** Optional Cubism-style Glue seam bindings between adjacent ArtMeshes */
+  glues?: GlueBinding[];
 }

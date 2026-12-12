@@ -3,6 +3,7 @@ import type {
   ArtMeshSkinning,
   DeformerNode,
   DeformerTree,
+  GlueBinding,
   MeshKeyform,
   MeshParamBinding,
   RotationDeformer,
@@ -18,6 +19,82 @@ import type {
   PartRect,
   RigManifest,
 } from '../types/live2d';
+
+/**
+ * Self-contained Glue seam builder (mirrors `autoBuildGlueBinding` in deformerOps.ts)
+ * so `autoRigCompiler.ts` stays directly executable by Node ESM (`scripts/compile_deformer_tree.mjs`)
+ * without runtime extensionless `.ts` imports.
+ */
+function buildAutoGlueBinding(
+  partA: Live2DPartMeta,
+  partB: Live2DPartMeta,
+  spec: {
+    id: string;
+    name: string;
+    nameZh: string;
+    maxDistPx: number;
+    weightA: number;
+    intensity: number;
+    maxPairs: number;
+  }
+): GlueBinding | null {
+  const buildVerts = (p: Live2DPartMeta): Float32Array => {
+    const cols = Math.max(2, Math.round(p.meshCols));
+    const rows = Math.max(2, Math.round(p.meshRows));
+    const out = new Float32Array((cols + 1) * (rows + 1) * 2);
+    let o = 0;
+    for (let r = 0; r <= rows; r++) {
+      const v = r / rows;
+      const y = p.bounds.y + v * p.bounds.h;
+      for (let c = 0; c <= cols; c++) {
+        const u = c / cols;
+        out[o++] = p.bounds.x + u * p.bounds.w;
+        out[o++] = y;
+      }
+    }
+    return out;
+  };
+  const vertsA = buildVerts(partA);
+  const vertsB = buildVerts(partB);
+  const countA = vertsA.length / 2;
+  const countB = vertsB.length / 2;
+  const maxDistSq = spec.maxDistPx * spec.maxDistPx;
+  const cands: Array<{ a: number; b: number; distSq: number }> = [];
+  for (let a = 0; a < countA; a++) {
+    const ax = vertsA[a * 2];
+    const ay = vertsA[a * 2 + 1];
+    for (let b = 0; b < countB; b++) {
+      const dx = ax - vertsB[b * 2];
+      const dy = ay - vertsB[b * 2 + 1];
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= maxDistSq) cands.push({ a, b, distSq: d2 });
+    }
+  }
+  if (cands.length === 0) return null;
+  cands.sort((p, q) => p.distSq - q.distSq);
+  const usedA = new Set<number>();
+  const usedB = new Set<number>();
+  const pairs: GlueBinding['pairs'] = [];
+  const wA = Math.max(0, Math.min(1, spec.weightA));
+  for (const c of cands) {
+    if (pairs.length >= spec.maxPairs) break;
+    if (usedA.has(c.a) || usedB.has(c.b)) continue;
+    usedA.add(c.a);
+    usedB.add(c.b);
+    pairs.push({ vertexA: c.a, vertexB: c.b, weightA: wA });
+  }
+  if (pairs.length === 0) return null;
+  return {
+    id: spec.id,
+    name: spec.name,
+    nameZh: spec.nameZh,
+    partA: partA.id,
+    partB: partB.id,
+    intensity: Math.max(0, Math.min(1, spec.intensity)),
+    enabled: true,
+    pairs,
+  };
+}
 
 /**
  * Universal, character-agnostic Auto-Rig Compiler.
@@ -1621,34 +1698,40 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
         {
           id: 'back_hair_phys1',
           paramIds: ['ParamHairBack1'],
-          keyValues: [[-1, 0, 1]],
-          keyforms: [-1, 0, 1].map((v) => {
-            if (v === 0) return zeroWarpKf(3, 3);
-            const s1 = v * 16;
-            const dx = new Array<number>(16).fill(0);
-            const dy = new Array<number>(16).fill(0);
-            for (let c = 0; c < 4; c++) {
-              dx[4 + c] = r3(s1 * 0.08);
-              dx[8 + c] = r3(s1 * 0.72);
-              dy[8 + c] = r3(-Math.abs(s1) * 0.1);
-            }
-            return { dx, dy };
+          keyValues: [[-1.2, 0, 1.2]],
+          keyforms: [-1.2, 0, 1.2].map((s) => {
+            if (s === 0) return zeroWarpKf(3, 3);
+            const swayAmp = 26 + backHairLenRatio * 18;
+            const flareAmp = 10 + backHairLenRatio * 6;
+            const liftAmp = 4.5 + backHairLenRatio * 2.5;
+            return fitCubicBezierGrid((u, v) => {
+              // Keep top crown (v <= 0.14) locked to the skull so back hair never peeks above bangs
+              const w = smoothstep(0.14, 0.88, v);
+              const sideSpread = (u - 0.5) * 2;
+              return [
+                s * swayAmp * w + Math.abs(s) * sideSpread * flareAmp * w * 0.5,
+                -Math.abs(s) * liftAmp * w,
+              ];
+            });
           }),
         },
         {
           id: 'back_hair_phys2',
           paramIds: ['ParamHairBack2'],
-          keyValues: [[-1, 0, 1]],
-          keyforms: [-1, 0, 1].map((v) => {
-            if (v === 0) return zeroWarpKf(3, 3);
-            const s2 = v * 28;
-            const dx = new Array<number>(16).fill(0);
-            const dy = new Array<number>(16).fill(0);
-            for (let c = 0; c < 4; c++) {
-              dx[12 + c] = r3(s2 * (1.0 + backHairLenRatio * 0.35));
-              dy[12 + c] = r3(-Math.abs(s2) * 0.14);
-            }
-            return { dx, dy };
+          keyValues: [[-1.2, 0, 1.2]],
+          keyforms: [-1.2, 0, 1.2].map((s) => {
+            if (s === 0) return zeroWarpKf(3, 3);
+            const tipAmp = 38 + backHairLenRatio * 24;
+            const flareAmp = 14 + backHairLenRatio * 8;
+            const liftAmp = 7.5 + backHairLenRatio * 4.0;
+            return fitCubicBezierGrid((u, v) => {
+              const w = Math.pow(smoothstep(0.26, 1.0, v), 1.35);
+              const sideSpread = (u - 0.5) * 2;
+              return [
+                s * tipAmp * w + Math.abs(s) * sideSpread * flareAmp * w * 0.5,
+                -Math.abs(s) * liftAmp * w,
+              ];
+            });
           }),
         },
         {
@@ -1693,13 +1776,19 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
           keyforms: [-30, 0, 30].map((azDeg) => {
             if (azDeg === 0) return zeroWarpKf(3, 3);
             const azRad = azDeg * DEG_TO_RAD;
+            // Short hair (bob) stays mostly rigid with the skull and only drapes softly at the tips;
+            // long hair keeps the upper crown locked (v < 0.42) and drapes below the neck/shoulders.
+            const vStart = 0.48 - backHairLenRatio * 0.10; // 0.48 (short) .. 0.38 (long)
+            const vEnd = 0.92 - backHairLenRatio * 0.06;   // 0.92 (short) .. 0.86 (long)
+            const drapeStrength = 0.16 + backHairLenRatio * 0.36; // 0.16 (short) .. 0.52 (long)
+            const swayShift = 1.5 + backHairLenRatio * 3.5;
             return fitCubicBezierGrid((u, v) => {
               const x0 = bhBounds.x + u * bhBounds.w;
               const y0 = bhBounds.y + v * bhBounds.h;
-              const hangW = smoothstep(0.24, 0.72, v);
-              const counterRoll = -azRad * hangW * (0.65 + backHairLenRatio * 0.25);
+              const hangW = smoothstep(vStart, vEnd, v);
+              const counterRoll = -azRad * hangW * drapeStrength;
               const [rx, ry] = rotate2D(x0, y0, headBase0X, headBase0Y, counterRoll);
-              return [rx - x0 - Math.sin(azRad) * 5.0 * hangW, ry - y0];
+              return [rx - x0 - Math.sin(azRad) * swayShift * hangW, ry - y0];
             });
           }),
         },
@@ -1902,6 +1991,33 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
       const sideSign = isLeft ? 1 : -1;
       const epX = ear.pivot[0] * W;
       const epY = ear.pivot[1] * H;
+      const earDrawOrderBinding: MeshParamBinding = isLeft
+        ? {
+            id: `${ear.id}_draw_order`,
+            paramIds: ['ParamAngleX'],
+            keyValues: [[-30, -14, 0, 6, 14, 30]],
+            keyforms: [
+              { drawOrderOffset: 1 },
+              { drawOrderOffset: 1 },
+              { drawOrderOffset: 0 },
+              { drawOrderOffset: 0 },
+              { drawOrderOffset: -6 },
+              { drawOrderOffset: -6 },
+            ],
+          }
+        : {
+            id: `${ear.id}_draw_order`,
+            paramIds: ['ParamAngleX'],
+            keyValues: [[-30, -14, -6, 0, 14, 30]],
+            keyforms: [
+              { drawOrderOffset: -6 },
+              { drawOrderOffset: -6 },
+              { drawOrderOffset: 0 },
+              { drawOrderOffset: 0 },
+              { drawOrderOffset: 1 },
+              { drawOrderOffset: 1 },
+            ],
+          };
       setArtMesh({
         partId: ear.id,
         parentDeformerId: 'D_ears_9axis',
@@ -1917,6 +2033,7 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
               return { scaleX: r4(Math.max(0.62, 1 - ax * sideSign * 0.2)) };
             }),
           },
+          earDrawOrderBinding,
         ],
       });
     }
@@ -2104,6 +2221,59 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
         bindings: [],
       });
     }
+  }
+
+  for (const hgId of ['headgear_front', 'headgear_back'] as const) {
+    const hgPart = partMap.get(hgId);
+    if (!hgPart) continue;
+    const isFront = hgId === 'headgear_front';
+    const hb = cleanRect(hgPart.bounds);
+    const rx = hgPart.pivot[0] * W;
+    const ry = hgPart.pivot[1] * H;
+    const pX = isFront ? 0.86 : 0.25;
+    const pY = isFront ? 0.82 : 0.3;
+
+    addDeformer({
+      id: `D_${hgId}_9axis`,
+      type: 'warp',
+      name: isFront ? 'Front Headgear / Hat / Halo 9-Axis' : 'Back Headgear 9-Axis',
+      nameZh: isFront ? '前置头饰/帽子/光环九轴变形器' : '后置头饰九轴变形器',
+      parentId: 'D_head_rot',
+      bounds: hb,
+      cols: 2,
+      rows: 2,
+      interp: 'bilinear',
+      bindings: [
+        makeHead9AxisBinding(`${hgId}_9axis`, hb, 2, 2, 'bilinear', (x, y, _u, _v, ax, ay) =>
+          headParallaxDelta(x, y, ax, ay, pX, pY, 0.045)
+        ),
+      ],
+    });
+
+    addDeformer({
+      id: `D_${hgId}`,
+      type: 'rotation',
+      name: isFront ? 'Front Headgear Sway' : 'Back Headgear Sway',
+      nameZh: isFront ? '前置头饰随动旋转器' : '后置头饰随动旋转器',
+      parentId: `D_${hgId}_9axis`,
+      origin: [r3(rx), r3(ry)],
+      bindings: [
+        {
+          id: `${hgId}_sway`,
+          paramIds: ['ParamHairFront'],
+          keyValues: [[-1.2, 0, 1.2]],
+          keyforms: [-1.2, 0, 1.2].map((v) => rotKf(0, 0, v * 0.035 * RAD_TO_DEG)),
+        },
+      ],
+    });
+
+    setArtMesh({
+      partId: hgPart.id,
+      parentDeformerId: `D_${hgId}`,
+      baseDrawOrder: hgPart.zIndex,
+      pivot: [r3(rx), r3(ry)],
+      bindings: [],
+    });
   }
 
   // --- 4D. Eyes: D_eyes_9axis -> D_eye_L / D_eye_R -> Eye ArtMeshes ---
@@ -3293,12 +3463,46 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
       ],
     });
 
+    const sideHairBindings: MeshParamBinding[] = [];
+    if (facePart) {
+      const behindFaceOffset = Math.min(-2, facePart.zIndex - sideHair.zIndex - 2);
+      sideHairBindings.push(
+        isLeft
+          ? {
+              id: `hair_side_${side}_draw_order`,
+              paramIds: ['ParamAngleX'],
+              keyValues: [[-30, -18, 0, 18, 24, 30]],
+              keyforms: [
+                { drawOrderOffset: 0 },
+                { drawOrderOffset: 0 },
+                { drawOrderOffset: 0 },
+                { drawOrderOffset: 0 },
+                { drawOrderOffset: behindFaceOffset },
+                { drawOrderOffset: behindFaceOffset },
+              ],
+            }
+          : {
+              id: `hair_side_${side}_draw_order`,
+              paramIds: ['ParamAngleX'],
+              keyValues: [[-30, -24, -18, 0, 18, 30]],
+              keyforms: [
+                { drawOrderOffset: behindFaceOffset },
+                { drawOrderOffset: behindFaceOffset },
+                { drawOrderOffset: 0 },
+                { drawOrderOffset: 0 },
+                { drawOrderOffset: 0 },
+                { drawOrderOffset: 0 },
+              ],
+            }
+      );
+    }
+
     setArtMesh({
       partId: sideHair.id,
       parentDeformerId: `D_hair_side_${side}_phys`,
       baseDrawOrder: sideHair.zIndex,
       pivot: [r3(rootX), r3(rootY)],
-      bindings: [],
+      bindings: sideHairBindings,
     });
   }
 
@@ -3383,10 +3587,83 @@ export function compileAutoRig(manifest: RigManifest): DeformerTree {
     };
   });
 
+  // =========================================================================
+  // 6. AUTOMATIC JOINT SEAM GLUE BINDINGS (Elbows & Wrists)
+  // =========================================================================
+
+  const glues: GlueBinding[] = [];
+  const defaultGlueSpecs: ReadonlyArray<{
+    id: string;
+    name: string;
+    nameZh: string;
+    partAId: string;
+    partBId: string;
+    maxDistPx: number;
+    weightA: number;
+    intensity: number;
+    maxPairs: number;
+  }> = [
+    {
+      id: 'glue_elbow_R',
+      name: 'Right Elbow Seam',
+      nameZh: '右肘接缝胶水',
+      partAId: 'arm_R_upper',
+      partBId: 'arm_R_forearm',
+      maxDistPx: 12,
+      weightA: 0.5,
+      intensity: 0.5,
+      maxPairs: 24,
+    },
+    {
+      id: 'glue_elbow_L',
+      name: 'Left Elbow Seam',
+      nameZh: '左肘接缝胶水',
+      partAId: 'arm_L_upper',
+      partBId: 'arm_L_forearm',
+      maxDistPx: 12,
+      weightA: 0.5,
+      intensity: 0.5,
+      maxPairs: 24,
+    },
+    {
+      id: 'glue_wrist_R',
+      name: 'Right Wrist Seam',
+      nameZh: '右腕接缝胶水',
+      partAId: 'arm_R_forearm',
+      partBId: 'hand_R',
+      maxDistPx: 12,
+      weightA: 0.5,
+      intensity: 0.5,
+      maxPairs: 16,
+    },
+    {
+      id: 'glue_wrist_L',
+      name: 'Left Wrist Seam',
+      nameZh: '左腕接缝胶水',
+      partAId: 'arm_L_forearm',
+      partBId: 'hand_L',
+      maxDistPx: 12,
+      weightA: 0.5,
+      intensity: 0.5,
+      maxPairs: 16,
+    },
+  ];
+
+  for (const spec of defaultGlueSpecs) {
+    const partA = partMap.get(spec.partAId);
+    const partB = partMap.get(spec.partBId);
+    if (!partA || !partB) continue;
+    const glue = buildAutoGlueBinding(partA, partB, spec);
+    if (glue) {
+      glues.push(glue);
+    }
+  }
+
   return {
     version: '2.0',
     deformers,
     artMeshes,
+    glues,
   };
 }
 

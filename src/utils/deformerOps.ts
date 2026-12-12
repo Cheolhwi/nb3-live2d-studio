@@ -2,8 +2,11 @@ import type {
   ArtMeshNode,
   DeformerNode,
   DeformerTree,
+  GlueBinding,
+  GlueVertexPair,
   MeshKeyform,
   MeshParamBinding,
+  PartColorTint,
   RotationDeformer,
   RotationKeyform,
   RotationParamBinding,
@@ -745,6 +748,585 @@ export function resetAllDrawOrders(
   for (const p of parts) {
     const mesh = ensureArtMeshEntry(nextTree, p);
     mesh.baseDrawOrder = pristineMap.get(p.id) ?? p.zIndex;
+  }
+  return nextTree;
+}
+
+function clamp01(v: number): number {
+  return v <= 0 ? 0 : v >= 1 ? 1 : v;
+}
+
+function findNeutralTickIndex(ticks: readonly number[]): number {
+  for (let i = 0; i < ticks.length; i++) {
+    if (Math.abs(ticks[i]) <= 1e-6) {
+      return i;
+    }
+  }
+  return Math.floor(ticks.length / 2);
+}
+
+/**
+ * Synthesizes diagonal (non-cardinal) keyforms on a 2D `WarpDeformer` or `RotationDeformer`
+ * parameter binding from its neutral keyform `C = (centerX, centerY)` and cardinal keyforms
+ * `X = (ix, centerY)` and `Y = (centerX, iy)`.
+ *
+ * - WarpKeyform: additive `(dx, dy) = X + Y - C`, multiplicative `opacity = clamp(X * Y / max(1e-4, C), 0, 1)`.
+ * - RotationKeyform: additive `(tx, ty, angleDeg) = X + Y - C`, multiplicative `(scaleX, scaleY, opacity) = X * Y / max(1e-4, C)`.
+ *
+ * Pure immutable update (never mutates the caller's tree).
+ */
+export function synthesize4CornersOnDeformerBinding(
+  tree: DeformerTree,
+  deformerId: string,
+  bindingIndex: number
+): { tree: DeformerTree; updatedCorners: number } {
+  const nextTree = cloneDeformerTree(tree);
+  const node = nextTree.deformers.find((d) => d.id === deformerId);
+  if (!node || bindingIndex < 0 || bindingIndex >= node.bindings.length) {
+    return { tree: nextTree, updatedCorners: 0 };
+  }
+
+  const binding = node.bindings[bindingIndex];
+  if (binding.paramIds.length !== 2 || binding.keyValues.length !== 2) {
+    return { tree: nextTree, updatedCorners: 0 };
+  }
+
+  const keysX = binding.keyValues[0];
+  const keysY = binding.keyValues[1];
+  const nx = keysX.length;
+  const ny = keysY.length;
+  if (nx < 3 || ny < 3 || binding.keyforms.length < nx * ny) {
+    return { tree: nextTree, updatedCorners: 0 };
+  }
+
+  const centerX = findNeutralTickIndex(keysX);
+  const centerY = findNeutralTickIndex(keysY);
+  let updatedCorners = 0;
+
+  if (node.type === 'warp') {
+    const warpBinding = node.bindings[bindingIndex];
+    const center = warpBinding.keyforms[centerX * ny + centerY];
+    if (!center) return { tree: nextTree, updatedCorners: 0 };
+
+    const baseCpCount = (node.cols + 1) * (node.rows + 1);
+    const cOp = Math.max(1e-4, center.opacity ?? 1);
+
+    for (let ix = 0; ix < nx; ix++) {
+      if (ix === centerX) continue;
+      const kfX = warpBinding.keyforms[ix * ny + centerY];
+      if (!kfX) continue;
+
+      for (let iy = 0; iy < ny; iy++) {
+        if (iy === centerY) continue;
+        const kfY = warpBinding.keyforms[centerX * ny + iy];
+        if (!kfY) continue;
+
+        const cpCount = Math.max(
+          baseCpCount,
+          center.dx.length,
+          center.dy.length,
+          kfX.dx.length,
+          kfX.dy.length,
+          kfY.dx.length,
+          kfY.dy.length
+        );
+        const dx = new Array<number>(cpCount);
+        const dy = new Array<number>(cpCount);
+        for (let k = 0; k < cpCount; k++) {
+          dx[k] = (kfX.dx[k] ?? 0) + (kfY.dx[k] ?? 0) - (center.dx[k] ?? 0);
+          dy[k] = (kfX.dy[k] ?? 0) + (kfY.dy[k] ?? 0) - (center.dy[k] ?? 0);
+        }
+        const opacity = clamp01(((kfX.opacity ?? 1) * (kfY.opacity ?? 1)) / cOp);
+        warpBinding.keyforms[ix * ny + iy] = { dx, dy, opacity };
+        updatedCorners++;
+      }
+    }
+  } else {
+    const rotBinding = node.bindings[bindingIndex];
+    const center = rotBinding.keyforms[centerX * ny + centerY];
+    if (!center) return { tree: nextTree, updatedCorners: 0 };
+
+    const cScaleX = Math.max(1e-4, center.scaleX);
+    const cScaleY = Math.max(1e-4, center.scaleY);
+    const cOp = Math.max(1e-4, center.opacity ?? 1);
+
+    for (let ix = 0; ix < nx; ix++) {
+      if (ix === centerX) continue;
+      const kfX = rotBinding.keyforms[ix * ny + centerY];
+      if (!kfX) continue;
+
+      for (let iy = 0; iy < ny; iy++) {
+        if (iy === centerY) continue;
+        const kfY = rotBinding.keyforms[centerX * ny + iy];
+        if (!kfY) continue;
+
+        rotBinding.keyforms[ix * ny + iy] = {
+          tx: kfX.tx + kfY.tx - center.tx,
+          ty: kfX.ty + kfY.ty - center.ty,
+          angleDeg: kfX.angleDeg + kfY.angleDeg - center.angleDeg,
+          scaleX: (kfX.scaleX * kfY.scaleX) / cScaleX,
+          scaleY: (kfX.scaleY * kfY.scaleY) / cScaleY,
+          opacity: clamp01(((kfX.opacity ?? 1) * (kfY.opacity ?? 1)) / cOp),
+        };
+        updatedCorners++;
+      }
+    }
+  }
+
+  return { tree: nextTree, updatedCorners };
+}
+
+/**
+ * Synthesizes diagonal (non-cardinal) keyforms on a 2D `ArtMeshNode` parameter binding
+ * using additive synthesis (`X + Y - C`) on `dx/dy/tx/ty/angleDeg/drawOrderOffset`
+ * (and `cheekBlush`/`sparkleBoost` if present) and multiplicative synthesis
+ * (`X * Y / max(1e-4, C)`) on `scaleX/scaleY/opacity`.
+ *
+ * Pure immutable update (never mutates the caller's tree).
+ */
+export function synthesize4CornersOnMeshBinding(
+  tree: DeformerTree,
+  partId: string,
+  bindingIndex: number
+): { tree: DeformerTree; updatedCorners: number } {
+  const nextTree = cloneDeformerTree(tree);
+  const meshNode = nextTree.artMeshes.find((m) => m.partId === partId);
+  if (!meshNode || bindingIndex < 0 || bindingIndex >= meshNode.bindings.length) {
+    return { tree: nextTree, updatedCorners: 0 };
+  }
+
+  const binding = meshNode.bindings[bindingIndex];
+  if (binding.paramIds.length !== 2 || binding.keyValues.length !== 2) {
+    return { tree: nextTree, updatedCorners: 0 };
+  }
+
+  const keysX = binding.keyValues[0];
+  const keysY = binding.keyValues[1];
+  const nx = keysX.length;
+  const ny = keysY.length;
+  if (nx < 3 || ny < 3 || binding.keyforms.length < nx * ny) {
+    return { tree: nextTree, updatedCorners: 0 };
+  }
+
+  const centerX = findNeutralTickIndex(keysX);
+  const centerY = findNeutralTickIndex(keysY);
+  const center = binding.keyforms[centerX * ny + centerY];
+  if (!center) return { tree: nextTree, updatedCorners: 0 };
+
+  const cScaleX = Math.max(1e-4, center.scaleX ?? 1);
+  const cScaleY = Math.max(1e-4, center.scaleY ?? 1);
+  const cOp = Math.max(1e-4, center.opacity ?? 1);
+  let updatedCorners = 0;
+
+  for (let ix = 0; ix < nx; ix++) {
+    if (ix === centerX) continue;
+    const kfX = binding.keyforms[ix * ny + centerY];
+    if (!kfX) continue;
+
+    for (let iy = 0; iy < ny; iy++) {
+      if (iy === centerY) continue;
+      const kfY = binding.keyforms[centerX * ny + iy];
+      if (!kfY) continue;
+
+      const flatIdx = ix * ny + iy;
+      const existing = binding.keyforms[flatIdx];
+      const nextKf: MeshKeyform = {};
+
+      if (
+        center.dx !== undefined ||
+        kfX.dx !== undefined ||
+        kfY.dx !== undefined ||
+        existing?.dx !== undefined
+      ) {
+        const len = Math.max(
+          center.dx?.length ?? 0,
+          kfX.dx?.length ?? 0,
+          kfY.dx?.length ?? 0,
+          existing?.dx?.length ?? 0
+        );
+        const dx = new Array<number>(len);
+        for (let k = 0; k < len; k++) {
+          dx[k] = (kfX.dx?.[k] ?? 0) + (kfY.dx?.[k] ?? 0) - (center.dx?.[k] ?? 0);
+        }
+        nextKf.dx = dx;
+      }
+
+      if (
+        center.dy !== undefined ||
+        kfX.dy !== undefined ||
+        kfY.dy !== undefined ||
+        existing?.dy !== undefined
+      ) {
+        const len = Math.max(
+          center.dy?.length ?? 0,
+          kfX.dy?.length ?? 0,
+          kfY.dy?.length ?? 0,
+          existing?.dy?.length ?? 0
+        );
+        const dy = new Array<number>(len);
+        for (let k = 0; k < len; k++) {
+          dy[k] = (kfX.dy?.[k] ?? 0) + (kfY.dy?.[k] ?? 0) - (center.dy?.[k] ?? 0);
+        }
+        nextKf.dy = dy;
+      }
+
+      if (
+        center.tx !== undefined ||
+        kfX.tx !== undefined ||
+        kfY.tx !== undefined ||
+        existing?.tx !== undefined
+      ) {
+        nextKf.tx = (kfX.tx ?? 0) + (kfY.tx ?? 0) - (center.tx ?? 0);
+      }
+
+      if (
+        center.ty !== undefined ||
+        kfX.ty !== undefined ||
+        kfY.ty !== undefined ||
+        existing?.ty !== undefined
+      ) {
+        nextKf.ty = (kfX.ty ?? 0) + (kfY.ty ?? 0) - (center.ty ?? 0);
+      }
+
+      if (
+        center.angleDeg !== undefined ||
+        kfX.angleDeg !== undefined ||
+        kfY.angleDeg !== undefined ||
+        existing?.angleDeg !== undefined
+      ) {
+        nextKf.angleDeg = (kfX.angleDeg ?? 0) + (kfY.angleDeg ?? 0) - (center.angleDeg ?? 0);
+      }
+
+      if (
+        center.drawOrderOffset !== undefined ||
+        kfX.drawOrderOffset !== undefined ||
+        kfY.drawOrderOffset !== undefined ||
+        existing?.drawOrderOffset !== undefined
+      ) {
+        nextKf.drawOrderOffset =
+          (kfX.drawOrderOffset ?? 0) + (kfY.drawOrderOffset ?? 0) - (center.drawOrderOffset ?? 0);
+      }
+
+      if (
+        center.cheekBlush !== undefined ||
+        kfX.cheekBlush !== undefined ||
+        kfY.cheekBlush !== undefined ||
+        existing?.cheekBlush !== undefined
+      ) {
+        nextKf.cheekBlush =
+          (kfX.cheekBlush ?? 0) + (kfY.cheekBlush ?? 0) - (center.cheekBlush ?? 0);
+      }
+
+      if (
+        center.sparkleBoost !== undefined ||
+        kfX.sparkleBoost !== undefined ||
+        kfY.sparkleBoost !== undefined ||
+        existing?.sparkleBoost !== undefined
+      ) {
+        nextKf.sparkleBoost =
+          (kfX.sparkleBoost ?? 0) + (kfY.sparkleBoost ?? 0) - (center.sparkleBoost ?? 0);
+      }
+
+      if (
+        center.scaleX !== undefined ||
+        kfX.scaleX !== undefined ||
+        kfY.scaleX !== undefined ||
+        existing?.scaleX !== undefined
+      ) {
+        nextKf.scaleX = ((kfX.scaleX ?? 1) * (kfY.scaleX ?? 1)) / cScaleX;
+      }
+
+      if (
+        center.scaleY !== undefined ||
+        kfX.scaleY !== undefined ||
+        kfY.scaleY !== undefined ||
+        existing?.scaleY !== undefined
+      ) {
+        nextKf.scaleY = ((kfX.scaleY ?? 1) * (kfY.scaleY ?? 1)) / cScaleY;
+      }
+
+      if (
+        center.opacity !== undefined ||
+        kfX.opacity !== undefined ||
+        kfY.opacity !== undefined ||
+        existing?.opacity !== undefined
+      ) {
+        nextKf.opacity = clamp01(((kfX.opacity ?? 1) * (kfY.opacity ?? 1)) / cOp);
+      }
+
+      binding.keyforms[flatIdx] = nextKf;
+      updatedCorners++;
+    }
+  }
+
+  return { tree: nextTree, updatedCorners };
+}
+
+function sanitizeRgba4(
+  rgba: readonly [number, number, number, number],
+  fallbackRgb: number
+): [number, number, number, number] {
+  return [
+    Number.isFinite(rgba[0]) ? clamp01(rgba[0]) : fallbackRgb,
+    Number.isFinite(rgba[1]) ? clamp01(rgba[1]) : fallbackRgb,
+    Number.isFinite(rgba[2]) ? clamp01(rgba[2]) : fallbackRgb,
+    Number.isFinite(rgba[3]) ? clamp01(rgba[3]) : 1,
+  ];
+}
+
+/**
+ * Immutably sets or clears `multiplyColor` / `screenColor` on the target `ArtMeshNode`.
+ * - Providing a color tuple clamps channels to `[0, 1]` and sets it.
+ * - Explicitly passing `undefined` for a channel (or passing `{}`) clears the tint channel(s).
+ */
+export function setArtMeshColorTint(
+  tree: DeformerTree,
+  partId: string,
+  tint: PartColorTint
+): DeformerTree {
+  const nextTree = cloneDeformerTree(tree);
+  const mesh = nextTree.artMeshes.find((m) => m.partId === partId);
+  if (!mesh) return nextTree;
+
+  const hasMultiplyKey = 'multiplyColor' in tint;
+  const hasScreenKey = 'screenColor' in tint;
+
+  if (!hasMultiplyKey && !hasScreenKey) {
+    delete mesh.multiplyColor;
+    delete mesh.screenColor;
+    return nextTree;
+  }
+
+  if (hasMultiplyKey) {
+    if (tint.multiplyColor) {
+      mesh.multiplyColor = sanitizeRgba4(tint.multiplyColor, 1);
+    } else {
+      delete mesh.multiplyColor;
+    }
+  }
+
+  if (hasScreenKey) {
+    if (tint.screenColor) {
+      mesh.screenColor = sanitizeRgba4(tint.screenColor, 0);
+    } else {
+      delete mesh.screenColor;
+    }
+  }
+
+  return nextTree;
+}
+
+/**
+ * Immutably clears `multiplyColor` and `screenColor` across all `ArtMeshNode`s in `tree`.
+ */
+export function resetAllArtMeshColorTints(tree: DeformerTree): DeformerTree {
+  const nextTree = cloneDeformerTree(tree);
+  for (let i = 0; i < nextTree.artMeshes.length; i++) {
+    delete nextTree.artMeshes[i].multiplyColor;
+    delete nextTree.artMeshes[i].screenColor;
+  }
+  return nextTree;
+}
+
+export interface AutoBuildGlueOptions {
+  id?: string;
+  name?: string;
+  nameZh?: string;
+  maxDistPx?: number;
+  weightA?: number;
+  intensity?: number;
+  maxPairs?: number;
+}
+
+function buildRestMeshGridVertices(part: Live2DPartMeta): Float64Array {
+  const cols = Math.max(2, part.meshCols);
+  const rows = Math.max(2, part.meshRows);
+  const vertCount = (cols + 1) * (rows + 1);
+  const verts = new Float64Array(vertCount * 2);
+  let ptr = 0;
+  for (let r = 0; r <= rows; r++) {
+    const v = r / rows;
+    const y = part.bounds.y + v * part.bounds.h;
+    for (let c = 0; c <= cols; c++) {
+      const u = c / cols;
+      const x = part.bounds.x + u * part.bounds.w;
+      verts[ptr] = x;
+      verts[ptr + 1] = y;
+      ptr += 2;
+    }
+  }
+  return verts;
+}
+
+/**
+ * Automatically builds a Cubism-style `GlueBinding` between two adjacent/overlapping ArtMeshes
+ * by pairing 1-to-1 nearest rest mesh grid vertices within `maxDistPx` (default 28 px),
+ * sorted greedily by ascending distance up to `maxPairs` (default 48).
+ *
+ * Returns `null` if no vertex pairs fall within `maxDistPx` (or if `partA.id === partB.id`).
+ */
+export function autoBuildGlueBinding(
+  partA: Live2DPartMeta,
+  partB: Live2DPartMeta,
+  options?: AutoBuildGlueOptions
+): GlueBinding | null {
+  if (partA.id === partB.id) return null;
+
+  const maxDistPx = options?.maxDistPx ?? 28;
+  if (!Number.isFinite(maxDistPx) || maxDistPx < 0) return null;
+
+  // Fast AABB rejection before enumerating vertex pairs
+  const bA = partA.bounds;
+  const bB = partB.bounds;
+  if (
+    bA.x + bA.w + maxDistPx < bB.x ||
+    bB.x + bB.w + maxDistPx < bA.x ||
+    bA.y + bA.h + maxDistPx < bB.y ||
+    bB.y + bB.h + maxDistPx < bA.y
+  ) {
+    return null;
+  }
+
+  const maxDistSq = maxDistPx * maxDistPx + 1e-9;
+  const weightA = clamp01(
+    typeof options?.weightA === 'number' && Number.isFinite(options.weightA) ? options.weightA : 0.5
+  );
+  const intensity = clamp01(
+    typeof options?.intensity === 'number' && Number.isFinite(options.intensity)
+      ? options.intensity
+      : 1
+  );
+  const maxPairs = Math.max(
+    1,
+    Math.floor(
+      typeof options?.maxPairs === 'number' && Number.isFinite(options.maxPairs)
+        ? options.maxPairs
+        : 48
+    )
+  );
+
+  const vertsA = buildRestMeshGridVertices(partA);
+  const vertsB = buildRestMeshGridVertices(partB);
+  const countA = vertsA.length >> 1;
+  const countB = vertsB.length >> 1;
+
+  const candidates: { vertexA: number; vertexB: number; distSq: number }[] = [];
+  for (let va = 0; va < countA; va++) {
+    const ax = vertsA[va * 2];
+    const ay = vertsA[va * 2 + 1];
+    for (let vb = 0; vb < countB; vb++) {
+      const dx = ax - vertsB[vb * 2];
+      const dy = ay - vertsB[vb * 2 + 1];
+      const distSq = dx * dx + dy * dy;
+      if (distSq <= maxDistSq) {
+        candidates.push({ vertexA: va, vertexB: vb, distSq });
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  candidates.sort(
+    (a, b) => a.distSq - b.distSq || a.vertexA - b.vertexA || a.vertexB - b.vertexB
+  );
+
+  const usedA = new Set<number>();
+  const usedB = new Set<number>();
+  const pairs: GlueVertexPair[] = [];
+
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (usedA.has(c.vertexA) || usedB.has(c.vertexB)) continue;
+    usedA.add(c.vertexA);
+    usedB.add(c.vertexB);
+    pairs.push({
+      vertexA: c.vertexA,
+      vertexB: c.vertexB,
+      weightA,
+    });
+    if (pairs.length >= maxPairs) break;
+  }
+
+  if (pairs.length === 0) return null;
+
+  return {
+    id: options?.id ?? `glue_${partA.id}_${partB.id}`,
+    name: options?.name ?? `${partA.name} <-> ${partB.name}`,
+    nameZh: options?.nameZh ?? `${partA.nameZh} ↔ ${partB.nameZh}`,
+    partA: partA.id,
+    partB: partB.id,
+    intensity,
+    enabled: true,
+    pairs,
+  };
+}
+
+/**
+ * Immutably toggles (or explicitly sets) `enabled` on the matching `GlueBinding`.
+ */
+export function toggleGlueBinding(
+  tree: DeformerTree,
+  glueId: string,
+  enabled?: boolean
+): DeformerTree {
+  const nextTree = cloneDeformerTree(tree);
+  const glue = nextTree.glues?.find((g) => g.id === glueId);
+  if (glue) {
+    glue.enabled = enabled !== undefined ? enabled : !(glue.enabled !== false);
+  }
+  return nextTree;
+}
+
+/**
+ * Immutably updates `intensity` (clamped to `[0, 1]`) on the matching `GlueBinding`.
+ */
+export function setGlueIntensity(
+  tree: DeformerTree,
+  glueId: string,
+  intensity: number
+): DeformerTree {
+  const nextTree = cloneDeformerTree(tree);
+  if (!Number.isFinite(intensity)) return nextTree;
+  const glue = nextTree.glues?.find((g) => g.id === glueId);
+  if (glue) {
+    glue.intensity = clamp01(intensity);
+  }
+  return nextTree;
+}
+
+/**
+ * Immutably adds a new `GlueBinding` or replaces an existing one with the same `id`.
+ */
+export function addOrReplaceGlueBinding(tree: DeformerTree, glue: GlueBinding): DeformerTree {
+  const nextTree = cloneDeformerTree(tree);
+  if (!nextTree.glues) {
+    nextTree.glues = [];
+  }
+  const clonedGlue: GlueBinding = {
+    ...glue,
+    intensity: Number.isFinite(glue.intensity) ? clamp01(glue.intensity) : 1,
+    pairs: glue.pairs.map((p) => ({
+      vertexA: p.vertexA,
+      vertexB: p.vertexB,
+      weightA: Number.isFinite(p.weightA) ? clamp01(p.weightA) : 0.5,
+    })),
+  };
+  const existingIdx = nextTree.glues.findIndex((g) => g.id === clonedGlue.id);
+  if (existingIdx >= 0) {
+    nextTree.glues[existingIdx] = clonedGlue;
+  } else {
+    nextTree.glues.push(clonedGlue);
+  }
+  return nextTree;
+}
+
+/**
+ * Immutably removes the `GlueBinding` matching `glueId` from `tree.glues`.
+ */
+export function removeGlueBinding(tree: DeformerTree, glueId: string): DeformerTree {
+  const nextTree = cloneDeformerTree(tree);
+  if (nextTree.glues) {
+    nextTree.glues = nextTree.glues.filter((g) => g.id !== glueId);
   }
   return nextTree;
 }

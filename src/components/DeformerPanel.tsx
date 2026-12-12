@@ -16,9 +16,11 @@ import { isDescendantDeformer } from '../utils/deformerOps';
 import {
   enumerateBindingKeyforms,
   findMatchingKeyformIndex,
+  get2DBindingMeta,
   getParamShortLabel,
 } from '../utils/keyformHelpers';
 import type { DeformerSelection, MeshBrushConfig } from './Live2DStage';
+import { KeyformXYPad } from './KeyformXYPad';
 import { SwissSlider } from './SwissSlider';
 import { SwissSelect } from './SwissSelect';
 
@@ -98,6 +100,18 @@ interface DeformerPanelProps {
   ) => void;
   onResetAllDeformers: () => void;
   onExportRigJson: () => void;
+  enableGlue?: boolean;
+  onToggleGlobalGlue?: () => void;
+  onToggleGlue?: (glueId: string) => void;
+  onSetGlueIntensity?: (glueId: string, intensity: number) => void;
+  onAddGlue?: (partA: string, partB: string) => { ok: boolean; message?: string } | void;
+  onRemoveGlue?: (glueId: string) => void;
+  onChangeParamXY?: (paramX: ParamId, valX: number, paramY: ParamId, valY: number) => void;
+  onSynthesize4Corners?: (
+    target:
+      | { kind: 'deformer'; deformerId: string; bindingIndex: number }
+      | { kind: 'mesh'; partId: string; bindingIndex: number }
+  ) => void;
 }
 
 type UnifiedTreeRow =
@@ -180,6 +194,14 @@ export function DeformerPanel({
   onResetCurrentKeyform,
   onResetAllDeformers,
   onExportRigJson,
+  enableGlue = true,
+  onToggleGlobalGlue,
+  onToggleGlue,
+  onSetGlueIntensity,
+  onAddGlue,
+  onRemoveGlue,
+  onChangeParamXY,
+  onSynthesize4Corners,
 }: DeformerPanelProps) {
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
@@ -198,6 +220,11 @@ export function DeformerPanel({
   // Inline "+ 绑定参数形态" state for ArtMesh sculpt inspector
   const [showMeshBindingPicker, setShowMeshBindingPicker] = useState(false);
   const [meshBindingParam, setMeshBindingParam] = useState<ParamId>('ParamAngleX');
+
+  // Glue add row state
+  const [gluePartA, setGluePartA] = useState<string>('');
+  const [gluePartB, setGluePartB] = useState<string>('');
+  const [glueFeedback, setGlueFeedback] = useState<string>('');
 
   // Drag-and-drop state
   const [dragPayload, setDragPayload] = useState<DragPayload | null>(null);
@@ -605,6 +632,17 @@ export function DeformerPanel({
 
   const is2DBinding = activeBinding ? activeBinding.paramIds.length === 2 : false;
   const gridCols2D = is2DBinding && activeBinding ? Math.max(1, activeBinding.keyValues[1]?.length ?? 3) : 3;
+  const deformer2DMeta = activeBinding ? get2DBindingMeta(activeBinding) : null;
+
+  const activeMeshBindingForXY = activeMeshSculptEntry
+    ? { bindingIndex: activeMeshSculptEntry.bindingIndex, binding: activeMeshSculptEntry.binding }
+    : selectedMeshNode && selectedMeshNode.bindings[selectedMeshBindingIndex]
+      ? { bindingIndex: selectedMeshBindingIndex, binding: selectedMeshNode.bindings[selectedMeshBindingIndex] }
+      : null;
+  const mesh2DMeta = activeMeshBindingForXY ? get2DBindingMeta(activeMeshBindingForXY.binding) : null;
+
+  const glues = tree.glues ?? [];
+  const totalGluePairs = glues.reduce((sum, g) => sum + g.pairs.length, 0);
 
   const ensureSnappedAndUpdateRotation = (patch: Partial<RotationKeyform>) => {
     if (!selectedNode || !activeBinding) return;
@@ -1187,6 +1225,33 @@ export function DeformerPanel({
               )}
             </div>
 
+            {/* 2D XY Parameter Control Pad + 4-Corner Auto-Synthesis */}
+            {deformer2DMeta && (
+              <KeyformXYPad
+                paramX={deformer2DMeta.paramX}
+                paramY={deformer2DMeta.paramY}
+                labelX={getParamShortLabel(deformer2DMeta.paramX)}
+                labelY={getParamShortLabel(deformer2DMeta.paramY)}
+                keysX={deformer2DMeta.keysX}
+                keysY={deformer2DMeta.keysY}
+                valueX={params[deformer2DMeta.paramX] ?? 0}
+                valueY={params[deformer2DMeta.paramY] ?? 0}
+                canSynthesize4Corners={
+                  deformer2DMeta.keysX.length >= 3 && deformer2DMeta.keysY.length >= 3
+                }
+                onChangeXY={(x, y) =>
+                  onChangeParamXY?.(deformer2DMeta.paramX, x, deformer2DMeta.paramY, y)
+                }
+                onSynthesize4Corners={() =>
+                  onSynthesize4Corners?.({
+                    kind: 'deformer',
+                    deformerId: selectedNode.id,
+                    bindingIndex: safeBindingIndex,
+                  })
+                }
+              />
+            )}
+
             {/* Keyform Tick Grid / Pills */}
             {activeBinding && keyformEntries.length > 0 && (
               <div className="space-y-1.5">
@@ -1618,6 +1683,35 @@ export function DeformerPanel({
                   })}
                 </div>
 
+                {/* 2D XY Pad for 2-Parameter ArtMesh Binding */}
+                {mesh2DMeta && activeMeshBindingForXY && (
+                  <div className="pt-1">
+                    <KeyformXYPad
+                      paramX={mesh2DMeta.paramX}
+                      paramY={mesh2DMeta.paramY}
+                      labelX={getParamShortLabel(mesh2DMeta.paramX)}
+                      labelY={getParamShortLabel(mesh2DMeta.paramY)}
+                      keysX={mesh2DMeta.keysX}
+                      keysY={mesh2DMeta.keysY}
+                      valueX={params[mesh2DMeta.paramX] ?? 0}
+                      valueY={params[mesh2DMeta.paramY] ?? 0}
+                      canSynthesize4Corners={
+                        mesh2DMeta.keysX.length >= 3 && mesh2DMeta.keysY.length >= 3
+                      }
+                      onChangeXY={(x, y) =>
+                        onChangeParamXY?.(mesh2DMeta.paramX, x, mesh2DMeta.paramY, y)
+                      }
+                      onSynthesize4Corners={() =>
+                        onSynthesize4Corners?.({
+                          kind: 'mesh',
+                          partId: selectedMeshNode.partId,
+                          bindingIndex: activeMeshBindingForXY.bindingIndex,
+                        })
+                      }
+                    />
+                  </div>
+                )}
+
                 {/* Mesh Keyform Tick Pills */}
                 {activeMeshSculptEntry && meshKeyformEntries.length > 0 && (
                   <div className="space-y-1.5 pt-1">
@@ -1691,6 +1785,164 @@ export function DeformerPanel({
             点击上方树节点编辑变形器或 ArtMesh 顶点
           </div>
         )}
+
+        {/* Glue Seam Binding Section */}
+        <div className="border border-[var(--line)] bg-paper p-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-baseline gap-1.5 min-w-0">
+              <span className="text-[11px] font-bold text-[var(--ink)] shrink-0">Glue 接缝缝合</span>
+              <span className="num text-[10px] text-[var(--muted)] truncate">
+                {glues.length}组 · {totalGluePairs}对
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onToggleGlobalGlue?.()}
+              title="全局开关 Glue 接缝缝合（实时对比缝合前后效果）"
+              className={`px-2 h-6 border text-[10px] font-medium cursor-pointer transition-colors shrink-0 ${
+                enableGlue
+                  ? 'border-[#000000] bg-[#000000] text-white'
+                  : 'border-[var(--line)] bg-paper text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
+              }`}
+            >
+              {enableGlue ? 'Glue 开' : 'Glue 关'}
+            </button>
+          </div>
+
+          {glues.length > 0 ? (
+            <div className="space-y-1.5">
+              {glues.map((glue) => {
+                const isGlueEnabled = glue.enabled !== false;
+                return (
+                  <div
+                    key={glue.id}
+                    className={`border p-2 space-y-1 transition-colors ${
+                      isGlueEnabled && enableGlue
+                        ? 'border-[var(--line)] bg-[var(--soft)]/40'
+                        : 'border-[var(--line)]/70 bg-[var(--soft)]/20 opacity-70'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-1.5">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11px] font-medium text-[var(--ink)] truncate">
+                          {glue.nameZh || glue.name}
+                        </div>
+                        <div className="num text-[9px] text-[var(--grey)] truncate">
+                          {glue.partA} ↔ {glue.partB} ({glue.pairs.length}对)
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onToggleGlue?.(glue.id)}
+                          aria-pressed={isGlueEnabled}
+                          title={isGlueEnabled ? '禁用此 Glue 接缝' : '启用此 Glue 接缝'}
+                          className={`px-1.5 h-5 border text-[9px] cursor-pointer transition-colors ${
+                            isGlueEnabled
+                              ? 'border-[#000000] bg-[#000000] text-white'
+                              : 'border-[var(--line)] bg-paper text-[var(--grey)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
+                          }`}
+                        >
+                          {isGlueEnabled ? '启用' : '关闭'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveGlue?.(glue.id)}
+                          title="删除此 Glue 接缝"
+                          aria-label={`删除 ${glue.nameZh || glue.name}`}
+                          className="w-5 h-5 border border-[var(--line)] hover:border-[var(--ink)] bg-paper text-[11px] leading-none text-[var(--grey)] hover:text-[var(--ink)] flex items-center justify-center cursor-pointer transition-colors"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] text-[var(--grey)] shrink-0">强度</span>
+                      <div className="flex-1 min-w-0">
+                        <SwissSlider
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={glue.intensity}
+                          disabled={!isGlueEnabled || !enableGlue}
+                          onDragStart={onBeginGestureUndo}
+                          onDragEnd={onEndGestureUndo}
+                          onChange={(val) => onSetGlueIntensity?.(glue.id, val)}
+                          onDoubleClick={() => onSetGlueIntensity?.(glue.id, 1)}
+                        />
+                      </div>
+                      <span className="num text-[10px] text-[var(--ink)] w-7 text-right shrink-0">
+                        {glue.intensity.toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="text-[10px] text-[var(--muted)] py-1">
+              暂无接缝绑定，选择相邻的两个部件添加自动缝合
+            </div>
+          )}
+
+          {/* Compact Add Glue Row */}
+          <div className="pt-1.5 border-t border-[var(--line)] space-y-1.5">
+            <div className="grid grid-cols-2 gap-1">
+              <SwissSelect
+                value={gluePartA}
+                onChange={(val) => {
+                  setGluePartA(val);
+                  setGlueFeedback('');
+                }}
+                ariaLabel="选择缝合部件 A"
+                className="w-full h-7 px-1.5 text-[10px]"
+                options={[
+                  { value: '', label: '部件 A...' },
+                  ...parts.map((p) => ({ value: p.id, label: p.nameZh || p.id })),
+                ]}
+              />
+              <SwissSelect
+                value={gluePartB}
+                onChange={(val) => {
+                  setGluePartB(val);
+                  setGlueFeedback('');
+                }}
+                ariaLabel="选择缝合部件 B"
+                className="w-full h-7 px-1.5 text-[10px]"
+                options={[
+                  { value: '', label: '部件 B...' },
+                  ...parts.map((p) => ({ value: p.id, label: p.nameZh || p.id })),
+                ]}
+              />
+            </div>
+            <button
+              type="button"
+              disabled={!gluePartA || !gluePartB || gluePartA === gluePartB}
+              onClick={() => {
+                if (!gluePartA || !gluePartB || gluePartA === gluePartB) return;
+                const res = onAddGlue?.(gluePartA, gluePartB);
+                if (res && res.message) {
+                  setGlueFeedback(res.message);
+                } else {
+                  setGlueFeedback('');
+                }
+              }}
+              className={`w-full h-7 border text-[11px] transition-colors ${
+                gluePartA && gluePartB && gluePartA !== gluePartB
+                  ? 'border-[var(--ink)] bg-paper text-[var(--ink)] hover:bg-[var(--ink)] hover:text-white cursor-pointer'
+                  : 'border-[var(--line)] bg-[var(--soft)] text-[var(--muted)] cursor-not-allowed'
+              }`}
+            >
+              + 缝合
+            </button>
+            {glueFeedback && (
+              <div className="px-2 py-1 border border-[var(--line)] bg-[var(--soft)] text-[10px] text-[var(--ink)] leading-snug">
+                {glueFeedback}
+              </div>
+            )}
+          </div>
+        </div>
 
         {/* Footer Reset All Deformers */}
         <div className="pt-2 border-t border-[var(--line)]">

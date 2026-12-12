@@ -2512,6 +2512,8 @@ export const DEFAULT_COMBO_IDS: string[] = ['wave', 'jump', 'shy', 'bow'];
 export interface MotionApplyResult {
   params: ParamValues;
   boneOverrides?: BoneOverrideMap;
+  drawOrderOverrides?: Record<string, number>;
+  partOpacityOverrides?: Record<string, number>;
   active: boolean;
   drivesEyes: boolean;
   drivesBreath: boolean;
@@ -2600,6 +2602,84 @@ function blendBoneOverrideMaps(
   return merged;
 }
 
+function cloneDrawOrderMap(map: Record<string, number>): Record<string, number> {
+  return { ...map };
+}
+
+function scaleDrawOrderMap(
+  map: Record<string, number> | null | undefined,
+  weight: number
+): Record<string, number> | undefined {
+  if (!map || weight <= 1e-5) return undefined;
+  const out: Record<string, number> = {};
+  let hasAny = false;
+  for (const key in map) {
+    const v = map[key] * weight;
+    if (Math.abs(v) > 1e-5) {
+      out[key] = v;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function blendDrawOrderMaps(
+  outMap: Record<string, number> | undefined,
+  actMap: Record<string, number> | undefined,
+  blendT: number
+): Record<string, number> | undefined {
+  if (!outMap && !actMap) return undefined;
+  if (!outMap) return scaleDrawOrderMap(actMap, blendT);
+  if (!actMap) return scaleDrawOrderMap(outMap, 1 - blendT);
+
+  const keys = new Set<string>([...Object.keys(outMap), ...Object.keys(actMap)]);
+  const merged: Record<string, number> = {};
+  let hasAny = false;
+  for (const key of keys) {
+    const v0 = outMap[key] ?? 0;
+    const v1 = actMap[key] ?? 0;
+    const v = v0 + (v1 - v0) * blendT;
+    if (Math.abs(v) > 1e-5) {
+      merged[key] = v;
+      hasAny = true;
+    }
+  }
+  return hasAny ? merged : undefined;
+}
+
+function blendPartOpacityMaps(
+  outMap: Record<string, number> | undefined,
+  actMap: Record<string, number> | undefined,
+  blendT: number
+): Record<string, number> | undefined {
+  if (!outMap && !actMap) return undefined;
+  const keys = new Set<string>([
+    ...(outMap ? Object.keys(outMap) : []),
+    ...(actMap ? Object.keys(actMap) : []),
+  ]);
+  const merged: Record<string, number> = {};
+  for (const key of keys) {
+    const neutral = key.startsWith('hand_swap_') ? 0 : 1;
+    const v0 = outMap?.[key] ?? neutral;
+    const v1 = actMap?.[key] ?? neutral;
+    merged[key] = clamp(v0 + (v1 - v0) * blendT, 0, 1);
+  }
+  return merged;
+}
+
+function fadePartOpacityToNeutral(
+  map: Record<string, number> | null | undefined,
+  keepWeight: number
+): Record<string, number> | undefined {
+  if (!map || keepWeight <= 1e-5) return undefined;
+  const out: Record<string, number> = {};
+  for (const key in map) {
+    const neutral = key.startsWith('hand_swap_') ? 0 : 1;
+    out[key] = clamp(neutral + (map[key] - neutral) * keepWeight, 0, 1);
+  }
+  return out;
+}
+
 const STOP_FADE_DURATION = 0.18;
 const INTERRUPT_CROSSFADE_DURATION = 0.18;
 const MAX_QUEUE_OVERLAP = 0.18;
@@ -2620,6 +2700,8 @@ export class Live2DMotionPlayer {
   private outgoingElapsed = 0;
   private outgoingSnapshot: ParamValues | null = null;
   private outgoingBoneOverridesSnapshot: BoneOverrideMap | null = null;
+  private outgoingDrawOrderOverridesSnapshot: Record<string, number> | null = null;
+  private outgoingPartOpacityOverridesSnapshot: Record<string, number> | null = null;
   private outgoingSnapshotDrivesEyes = false;
   private outgoingSnapshotDrivesBreath = false;
   private crossfadeElapsed = 0;
@@ -2628,13 +2710,17 @@ export class Live2DMotionPlayer {
   // Graceful stop fade-out state
   private stopFadeFrom: ParamValues | null = null;
   private stopFadeBoneOverrides: BoneOverrideMap | null = null;
+  private stopFadeDrawOrderOverrides: Record<string, number> | null = null;
+  private stopFadePartOpacityOverrides: Record<string, number> | null = null;
   private stopFadeElapsed = 0;
   private stopFadeDrivesEyes = false;
   private stopFadeDrivesBreath = false;
 
-  // Last emitted params & bone overrides for seamless mid-flight transitions or graceful stop
+  // Last emitted params, bone overrides & draw-order overrides for seamless transitions/stop
   private lastOutputParams: ParamValues | null = null;
   private lastOutputBoneOverrides: BoneOverrideMap | null = null;
+  private lastOutputDrawOrderOverrides: Record<string, number> | null = null;
+  private lastOutputPartOpacityOverrides: Record<string, number> | null = null;
 
   constructor(clips: MotionClip[] = BUILTIN_MOTIONS) {
     for (const clip of clips) {
@@ -2659,6 +2745,8 @@ export class Live2DMotionPlayer {
     }
     this.stopFadeFrom = null;
     this.stopFadeBoneOverrides = null;
+    this.stopFadeDrawOrderOverrides = null;
+    this.stopFadePartOpacityOverrides = null;
     this.stopFadeElapsed = 0;
     this.stopFadeDrivesEyes = false;
     this.stopFadeDrivesBreath = false;
@@ -2687,6 +2775,8 @@ export class Live2DMotionPlayer {
     }
     this.stopFadeFrom = null;
     this.stopFadeBoneOverrides = null;
+    this.stopFadeDrawOrderOverrides = null;
+    this.stopFadePartOpacityOverrides = null;
     this.stopFadeElapsed = 0;
     this.stopFadeDrivesEyes = false;
     this.stopFadeDrivesBreath = false;
@@ -2707,6 +2797,12 @@ export class Live2DMotionPlayer {
       this.stopFadeFrom = { ...this.lastOutputParams };
       this.stopFadeBoneOverrides = this.lastOutputBoneOverrides
         ? cloneBoneOverrideMap(this.lastOutputBoneOverrides)
+        : null;
+      this.stopFadeDrawOrderOverrides = this.lastOutputDrawOrderOverrides
+        ? cloneDrawOrderMap(this.lastOutputDrawOrderOverrides)
+        : null;
+      this.stopFadePartOpacityOverrides = this.lastOutputPartOpacityOverrides
+        ? { ...this.lastOutputPartOpacityOverrides }
         : null;
       this.stopFadeElapsed = 0;
       this.stopFadeDrivesEyes =
@@ -2729,6 +2825,7 @@ export class Live2DMotionPlayer {
     this.outgoingElapsed = 0;
     this.outgoingSnapshot = null;
     this.outgoingBoneOverridesSnapshot = null;
+    this.outgoingDrawOrderOverridesSnapshot = null;
     this.outgoingSnapshotDrivesEyes = false;
     this.outgoingSnapshotDrivesBreath = false;
     this.crossfadeElapsed = 0;
@@ -2741,6 +2838,13 @@ export class Live2DMotionPlayer {
 
   public registerClip(clip: MotionClip): void {
     this.clips.set(clip.id, clip);
+  }
+
+  public unregisterClip(clipId: string): void {
+    this.clips.delete(clipId);
+    if (this.activeClipId === clipId) {
+      this.stop();
+    }
   }
 
   public getState(): MotionPlaybackState {
@@ -2777,6 +2881,14 @@ export class Live2DMotionPlayer {
         }
 
         const fadedBoneOverrides = scaleBoneOverrideMap(this.stopFadeBoneOverrides, keepWeight);
+        const fadedDrawOrderOverrides = scaleDrawOrderMap(
+          this.stopFadeDrawOrderOverrides,
+          keepWeight
+        );
+        const fadedPartOpacityOverrides = fadePartOpacityToNeutral(
+          this.stopFadePartOpacityOverrides,
+          keepWeight
+        );
 
         const drivesEyes = this.stopFadeDrivesEyes && keepWeight > 0.01;
         const drivesBreath = this.stopFadeDrivesBreath && keepWeight > 0.01;
@@ -2784,15 +2896,25 @@ export class Live2DMotionPlayer {
         this.lastOutputBoneOverrides = fadedBoneOverrides
           ? cloneBoneOverrideMap(fadedBoneOverrides)
           : null;
+        this.lastOutputDrawOrderOverrides = fadedDrawOrderOverrides
+          ? cloneDrawOrderMap(fadedDrawOrderOverrides)
+          : null;
+        this.lastOutputPartOpacityOverrides = fadedPartOpacityOverrides
+          ? { ...fadedPartOpacityOverrides }
+          : null;
 
         if (progress >= 1) {
           this.stopFadeFrom = null;
           this.stopFadeBoneOverrides = null;
+          this.stopFadeDrawOrderOverrides = null;
+          this.stopFadePartOpacityOverrides = null;
           this.stopFadeElapsed = 0;
           this.stopFadeDrivesEyes = false;
           this.stopFadeDrivesBreath = false;
           this.lastOutputParams = null;
           this.lastOutputBoneOverrides = null;
+          this.lastOutputDrawOrderOverrides = null;
+          this.lastOutputPartOpacityOverrides = null;
           return {
             params: out,
             active: false,
@@ -2805,6 +2927,8 @@ export class Live2DMotionPlayer {
         return {
           params: out,
           boneOverrides: fadedBoneOverrides,
+          drawOrderOverrides: fadedDrawOrderOverrides,
+          partOpacityOverrides: fadedPartOpacityOverrides,
           active: true,
           drivesEyes,
           drivesBreath,
@@ -2846,6 +2970,7 @@ export class Live2DMotionPlayer {
         this.outgoingElapsed = 0;
         this.outgoingSnapshot = null;
         this.outgoingBoneOverridesSnapshot = null;
+        this.outgoingDrawOrderOverridesSnapshot = null;
         this.outgoingSnapshotDrivesEyes = false;
         this.outgoingSnapshotDrivesBreath = false;
         this.crossfadeElapsed = 0;
@@ -2875,6 +3000,7 @@ export class Live2DMotionPlayer {
           this.outgoingElapsed = this.elapsed;
           this.outgoingSnapshot = null;
           this.outgoingBoneOverridesSnapshot = null;
+          this.outgoingDrawOrderOverridesSnapshot = null;
           this.outgoingSnapshotDrivesEyes = false;
           this.outgoingSnapshotDrivesBreath = false;
           this.crossfadeElapsed = 0;
@@ -2916,6 +3042,8 @@ export class Live2DMotionPlayer {
 
     let finalParams: ParamValues;
     let finalBoneOverrides: BoneOverrideMap | undefined;
+    let finalDrawOrderOverrides: Record<string, number> | undefined;
+    let finalPartOpacityOverrides: Record<string, number> | undefined;
     let drivesEyes = this.clipDrivesEyes(activeClip);
     let drivesBreath = this.clipDrivesBreath(activeClip);
 
@@ -2923,10 +3051,14 @@ export class Live2DMotionPlayer {
       const blendT = smoothstep(this.crossfadeElapsed / this.crossfadeDuration);
       let outgoingParams: ParamValues;
       let outgoingBoneOverrides: BoneOverrideMap | undefined;
+      let outgoingDrawOrderOverrides: Record<string, number> | undefined;
+      let outgoingPartOpacityOverrides: Record<string, number> | undefined;
 
       if (this.outgoingSnapshot) {
         outgoingParams = this.outgoingSnapshot;
         outgoingBoneOverrides = this.outgoingBoneOverridesSnapshot ?? undefined;
+        outgoingDrawOrderOverrides = this.outgoingDrawOrderOverridesSnapshot ?? undefined;
+        outgoingPartOpacityOverrides = this.outgoingPartOpacityOverridesSnapshot ?? undefined;
       } else {
         const outEval = this.evaluateClip(
           this.outgoingClip!,
@@ -2937,6 +3069,8 @@ export class Live2DMotionPlayer {
         );
         outgoingParams = outEval.params;
         outgoingBoneOverrides = outEval.boneOverrides;
+        outgoingDrawOrderOverrides = outEval.drawOrderOverrides;
+        outgoingPartOpacityOverrides = outEval.partOpacityOverrides;
       }
 
       finalParams = { ...baseParams };
@@ -2948,6 +3082,16 @@ export class Live2DMotionPlayer {
       finalBoneOverrides = blendBoneOverrideMaps(
         outgoingBoneOverrides,
         activeEval.boneOverrides,
+        blendT
+      );
+      finalDrawOrderOverrides = blendDrawOrderMaps(
+        outgoingDrawOrderOverrides,
+        activeEval.drawOrderOverrides,
+        blendT
+      );
+      finalPartOpacityOverrides = blendPartOpacityMaps(
+        outgoingPartOpacityOverrides,
+        activeEval.partOpacityOverrides,
         blendT
       );
 
@@ -2964,16 +3108,26 @@ export class Live2DMotionPlayer {
     } else {
       finalParams = activeEval.params;
       finalBoneOverrides = activeEval.boneOverrides;
+      finalDrawOrderOverrides = activeEval.drawOrderOverrides;
+      finalPartOpacityOverrides = activeEval.partOpacityOverrides;
     }
 
     this.lastOutputParams = { ...finalParams };
     this.lastOutputBoneOverrides = finalBoneOverrides
       ? cloneBoneOverrideMap(finalBoneOverrides)
       : null;
+    this.lastOutputDrawOrderOverrides = finalDrawOrderOverrides
+      ? cloneDrawOrderMap(finalDrawOrderOverrides)
+      : null;
+    this.lastOutputPartOpacityOverrides = finalPartOpacityOverrides
+      ? { ...finalPartOpacityOverrides }
+      : null;
 
     return {
       params: finalParams,
       boneOverrides: finalBoneOverrides,
+      drawOrderOverrides: finalDrawOrderOverrides,
+      partOpacityOverrides: finalPartOpacityOverrides,
       active: true,
       drivesEyes,
       drivesBreath,
@@ -2987,6 +3141,12 @@ export class Live2DMotionPlayer {
       this.outgoingSnapshot = { ...this.lastOutputParams };
       this.outgoingBoneOverridesSnapshot = this.lastOutputBoneOverrides
         ? cloneBoneOverrideMap(this.lastOutputBoneOverrides)
+        : null;
+      this.outgoingDrawOrderOverridesSnapshot = this.lastOutputDrawOrderOverrides
+        ? cloneDrawOrderMap(this.lastOutputDrawOrderOverrides)
+        : null;
+      this.outgoingPartOpacityOverridesSnapshot = this.lastOutputPartOpacityOverrides
+        ? { ...this.lastOutputPartOpacityOverrides }
         : null;
       this.outgoingSnapshotDrivesEyes =
         (currentClip ? this.clipDrivesEyes(currentClip) : false) ||
@@ -3012,6 +3172,7 @@ export class Live2DMotionPlayer {
     this.outgoingElapsed = 0;
     this.outgoingSnapshot = null;
     this.outgoingBoneOverridesSnapshot = null;
+    this.outgoingDrawOrderOverridesSnapshot = null;
     this.outgoingSnapshotDrivesEyes = false;
     this.outgoingSnapshotDrivesBreath = false;
     this.crossfadeElapsed = 0;
@@ -3025,7 +3186,12 @@ export class Live2DMotionPlayer {
     baseParams: ParamValues,
     applyFadeIn: boolean,
     applyFadeOut: boolean
-  ): { params: ParamValues; boneOverrides?: BoneOverrideMap } {
+  ): {
+    params: ParamValues;
+    boneOverrides?: BoneOverrideMap;
+    drawOrderOverrides?: Record<string, number>;
+    partOpacityOverrides?: Record<string, number>;
+  } {
     const clampedT = clamp(t, 0, clip.duration);
 
     let envelope = 1;
@@ -3085,7 +3251,31 @@ export class Live2DMotionPlayer {
       }
     }
 
-    return { params: out, boneOverrides };
+    let drawOrderOverrides: Record<string, number> | undefined;
+    const drawOrderTracks = clip.drawOrderTracks;
+    if (drawOrderTracks && drawOrderTracks.length > 0 && envelope > 1e-5) {
+      for (let i = 0; i < drawOrderTracks.length; i++) {
+        const dtr = drawOrderTracks[i];
+        const sampled = sampleKeyframes(dtr.keyframes, clampedT);
+        const weighted = sampled * envelope;
+        if (Math.abs(weighted) > 1e-5) {
+          if (!drawOrderOverrides) drawOrderOverrides = {};
+          drawOrderOverrides[dtr.partId] = weighted;
+        }
+      }
+    }
+
+    let partOpacityOverrides: Record<string, number> | undefined;
+    const partOpTracks = clip.partOpacityTracks;
+    if (partOpTracks && partOpTracks.length > 0) {
+      partOpacityOverrides = {};
+      for (let i = 0; i < partOpTracks.length; i++) {
+        const ptr = partOpTracks[i];
+        partOpacityOverrides[ptr.partId] = clamp(sampleKeyframes(ptr.keyframes, clampedT), 0, 1);
+      }
+    }
+
+    return { params: out, boneOverrides, drawOrderOverrides, partOpacityOverrides };
   }
 
   private clipDrivesEyes(clip: MotionClip): boolean {
@@ -3117,16 +3307,22 @@ export class Live2DMotionPlayer {
     this.outgoingElapsed = 0;
     this.outgoingSnapshot = null;
     this.outgoingBoneOverridesSnapshot = null;
+    this.outgoingDrawOrderOverridesSnapshot = null;
+    this.outgoingPartOpacityOverridesSnapshot = null;
     this.outgoingSnapshotDrivesEyes = false;
     this.outgoingSnapshotDrivesBreath = false;
     this.crossfadeElapsed = 0;
     this.crossfadeDuration = 0;
     this.stopFadeFrom = null;
     this.stopFadeBoneOverrides = null;
+    this.stopFadeDrawOrderOverrides = null;
+    this.stopFadePartOpacityOverrides = null;
     this.stopFadeElapsed = 0;
     this.stopFadeDrivesEyes = false;
     this.stopFadeDrivesBreath = false;
     this.lastOutputParams = null;
     this.lastOutputBoneOverrides = null;
+    this.lastOutputDrawOrderOverrides = null;
+    this.lastOutputPartOpacityOverrides = null;
   }
 }

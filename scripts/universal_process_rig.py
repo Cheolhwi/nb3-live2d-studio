@@ -2192,6 +2192,313 @@ def crop_and_save(rgba_hi: np.ndarray, out_parts_dir: Path, part_id: str, tW: in
     }
 
 
+def trim_back_hair_duplicate_pigtails(
+    back_hair: np.ndarray | None,
+    hair_sides: np.ndarray | None,
+    face_bbox: tuple[int, int, int, int],
+    mid_x: int,
+) -> np.ndarray | None:
+    """
+    Removes duplicate temple-level side pigtails / twin-tails that NB3 occasionally
+    paints onto BOTH `back_hair` and `hair_sides`.
+
+    Preserves 100% of the solid head-core & lower-back hair fill (so swaying side
+    hair never exposes a gap), while smoothly feathering out exterior side protrusions
+    (`|x - mid_x| > 0.76 * fw`, upper temple-to-jaw band) that are already owned by
+    `hair_sides` so head tilts never show double-pigtail ghosting.
+    """
+    if back_hair is None or hair_sides is None:
+        return back_hair
+    if not has_content(back_hair, 50) or not has_content(hair_sides, 50):
+        return back_hair
+
+    H, W = back_hair.shape[:2]
+    fx0, fy0, fx1, fy1 = face_bbox
+    fw = max(1.0, float(fx1 - fx0))
+    fh = max(1.0, float(fy1 - fy0))
+
+    bh_bb = bbox_of(back_hair)
+    if not bh_bb:
+        return back_hair
+    bh_h = bh_bb[3] - bh_bb[1]
+    # Only trim exterior upper pigtails on medium/long back hair or clear temple protrusions;
+    # short bobs (bh_h < 1.55 * fh) rely on the flared side silhouette for back-hair volume.
+    if bh_h < fh * 1.55:
+        return back_hair
+
+    yy, xx = np.mgrid[0:H, 0:W]
+    dx_abs = np.abs(xx.astype(np.float32) - float(mid_x))
+
+    # Exterior temple zone: outside main skull width & above lower shoulder drape
+    hs_zone = dilate_bool(hair_sides[:, :, 3] > 40, 8)
+    y_cut = fy1 + fh * 0.28
+    in_dup_zone = (back_hair[:, :, 3] > 8) & hs_zone & (dx_abs > fw * 0.72) & (yy < y_cut)
+    if int(in_dup_zone.sum()) < 400:
+        return back_hair
+
+    # Smooth horizontal & vertical feather so the hidden transition tucked behind hair_sides has zero hard seam
+    w_x = _smoothstep(fw * 0.70, fw * 0.84, dx_abs)
+    w_y = 1.0 - _smoothstep(fy1 + fh * 0.08, y_cut, yy.astype(np.float32))
+    erase_w = (w_x * w_y) * hs_zone.astype(np.float32)
+
+    out = back_hair.copy()
+    keep_factor = np.clip(1.0 - erase_w, 0.0, 1.0)
+    out[:, :, 3] = np.round(out[:, :, 3].astype(np.float32) * keep_factor).astype(np.uint8)
+
+    # Remove tiny disconnected whisker specks left outside the crown
+    rem_comps = _find_connected_components(out[:, :, 3] > 24, min_area=1)
+    for ys, xs in rem_comps:
+        if len(xs) < 150:
+            out[ys, xs, 3] = 0
+
+    trimmed_px = int(((back_hair[:, :, 3] > 24) & (out[:, :, 3] <= 24)).sum())
+    if trimmed_px > 0:
+        print(f"[Rig] Back-hair duplicate exterior pigtails trimmed: {trimmed_px} px feathered cleanly")
+    return out
+
+
+def strip_outerwear_back_lining(
+    outerwear: np.ndarray | None,
+    body_inner: np.ndarray | None,
+    master: np.ndarray | None,
+) -> np.ndarray | None:
+    """
+    Removes hallucinated jacket/coat interior back-lining painted by NB3 across the
+    open chest gap of open-front outerwear.
+
+    When NB3 isolates an open jacket onto #FF00FF, it often fills the hollow center
+    opening with gray/shaded back-interior fabric and a curved rear hem. Because
+    `jacket_torso` renders IN FRONT OF `body_inner`, that back lining hides the
+    character's real inner shirt.
+
+    Using pixel-locked `master` vs `outerwear` vs `body_inner`, any cohesive region
+    overlapping `body_inner` where `master` closely matches `body_inner` instead of
+    `outerwear` is carved cleanly back to alpha=0 while preserving front lapels,
+    collars, pockets, and chest buckle straps 100% intact.
+    """
+    if outerwear is None or body_inner is None or master is None:
+        return outerwear
+
+    ov = (outerwear[:, :, 3] > 24) & (body_inner[:, :, 3] > 80) & (master[:, :, 3] > 120)
+    if int(ov.sum()) < 400:
+        return outerwear
+
+    m_rgb = master[:, :, :3].astype(np.float32)
+    o_rgb = outerwear[:, :, :3].astype(np.float32)
+    b_rgb = body_inner[:, :, :3].astype(np.float32)
+
+    d_outer = np.linalg.norm(m_rgb - o_rgb, axis=-1)
+    d_body = np.linalg.norm(m_rgb - b_rgb, axis=-1)
+
+    # Strong back-lining pixels: master clearly shows body_inner, NOT outerwear
+    strong_lining = ov & (d_outer > 32.0) & (d_body + 20.0 < d_outer) & (d_body < 55.0)
+    if int(strong_lining.sum()) < 400:
+        return outerwear
+
+    seed = erode_bool(strong_lining, 2)
+    comps = _find_connected_components(seed, min_area=400)
+    if not comps:
+        return outerwear
+
+    H, W = outerwear.shape[:2]
+    lining_core = np.zeros((H, W), dtype=bool)
+    for ys, xs in comps:
+        lining_core[ys, xs] = True
+
+    # Grow back up to the real front-lapel boundary, including dark inner-hem outline strokes
+    # drawn over body_inner, without eating into real front lapels/straps (where d_outer is small)
+    soft_lining = ov & (d_outer > 20.0) & (d_body + 8.0 < d_outer)
+    carve_mask = lining_core | (dilate_bool(lining_core, 6) & soft_lining)
+    # Catch 2-3px dark outline rim along the carved interior edge where master != outerwear
+    rim_outline = dilate_bool(carve_mask, 3) & (~carve_mask) & ov & (d_outer > 26.0) & (d_body < 65.0)
+    carve_mask |= rim_outline
+
+    # Soft 1px feather on the outer edge of the carve mask for clean anti-aliasing
+    feather_ring = dilate_bool(carve_mask, 1) & (~carve_mask) & (outerwear[:, :, 3] > 0)
+
+    out = outerwear.copy()
+    out[carve_mask, 3] = 0
+    out[feather_ring, 3] = (out[feather_ring, 3].astype(np.float32) * 0.45).astype(np.uint8)
+
+    # Drop any tiny disconnected debris islands left inside the carved chest opening
+    rem_comps = _find_connected_components(out[:, :, 3] > 24, min_area=1)
+    for ys, xs in rem_comps:
+        if len(xs) < 120:
+            out[ys, xs, 3] = 0
+
+    carved_px = int(carve_mask.sum())
+    print(f"[Rig] Outerwear back-lining stripped: {len(comps)} region(s), {carved_px} px carved cleanly")
+    return out
+
+
+def classify_headgear_components(
+    headgear: np.ndarray | None,
+    hair_bangs: np.ndarray | None,
+    hair_sides: np.ndarray | None,
+    face_bbox: tuple[int, int, int, int],
+    mid_x: int,
+) -> dict[str, np.ndarray | None]:
+    """
+    Character-agnostic headgear segmentation & classification.
+
+    Unlike naive `split_lr(headgear, mid_x)`, this segments connected components
+    first so hats, nurse caps, crowns, halos, headbands, and center hairpins are
+    NEVER sliced down the midline or misclassified as twitching animal ears.
+
+    Returns dict with keys:
+      - `kemono_ear_R`, `kemono_ear_L`: ONLY true symmetric L/R animal ear / horn pairs
+        protruding above the hair crown (placed behind hair_bangs with ear-bounce physics)
+      - `headgear_front`: whole center / cross-midline headgear (hats, caps, halos,
+        crowns, center bows, forehead clips — placed ABOVE hair_bangs, uncut)
+      - `hairpin_R`, `hairpin_L`: side-mounted front hairpins, flowers, ribbons, or
+        asymmetric side hats (placed ABOVE hair_bangs & hair_sides)
+    """
+    result: dict[str, np.ndarray | None] = {
+        "kemono_ear_R": None,
+        "kemono_ear_L": None,
+        "headgear_front": None,
+        "hairpin_R": None,
+        "hairpin_L": None,
+    }
+    if headgear is None or not has_content(headgear, 20):
+        return result
+
+    H, W = headgear.shape[:2]
+    fx0, fy0, fx1, fy1 = face_bbox
+    fw = max(1.0, float(fx1 - fx0))
+    fh = max(1.0, float(fy1 - fy0))
+
+    # Robust hair-crown top (ignore thin ahoge strands by requiring >= 35% face width)
+    crown_y0 = float(fy0)
+    if hair_bangs is not None and has_content(hair_bangs, 20):
+        hb_mask = hair_bangs[:, :, 3] > 80
+        row_counts = hb_mask.sum(axis=1)
+        wide_rows = np.where(row_counts >= max(16, int(fw * 0.35)))[0]
+        if len(wide_rows) > 0:
+            crown_y0 = float(wide_rows[0])
+        else:
+            b_bb = bbox_of(hair_bangs)
+            if b_bb:
+                crown_y0 = float(b_bb[1])
+
+    front_hair_mask = np.zeros((H, W), dtype=bool)
+    if hair_bangs is not None:
+        front_hair_mask |= hair_bangs[:, :, 3] > 80
+    if hair_sides is not None:
+        front_hair_mask |= hair_sides[:, :, 3] > 80
+
+    comps_raw = _find_connected_components(headgear[:, :, 3] > 8, min_area=20)
+    if not comps_raw:
+        return result
+
+    mid_tol = max(8.0, fw * 0.025)
+    comp_infos = []
+    for ys, xs in comps_raw:
+        x0, x1 = int(xs.min()), int(xs.max())
+        y0, y1 = int(ys.min()), int(ys.max())
+        cx, cy = float(xs.mean()), float(ys.mean())
+        area = int(len(xs))
+        crosses_mid = (x0 < mid_x - mid_tol) and (x1 > mid_x + mid_tol)
+        centered = abs(cx - mid_x) < fw * 0.14
+        ov_ratio = float(front_hair_mask[ys, xs].sum()) / float(max(1, area))
+        side = "CENTER" if (crosses_mid or centered) else ("R" if cx < mid_x else "L")
+        comp_infos.append({
+            "ys": ys,
+            "xs": xs,
+            "bb": (x0, y0, x1, y1),
+            "cx": cx,
+            "cy": cy,
+            "area": area,
+            "side": side,
+            "ov_ratio": ov_ratio,
+            "bucket": None,
+        })
+
+    # Detect true symmetric animal-ear / horn pairs strictly above the hair crown
+    def _is_ear_candidate(c: dict) -> bool:
+        if c["side"] not in ("R", "L"):
+            return False
+        _, y0, _, _ = c["bb"]
+        if c["area"] < fw * fh * 0.03:
+            return False
+        # Must protrude noticeably above main hair crown & sit above upper forehead
+        if y0 >= crown_y0 - fh * 0.08:
+            return False
+        if c["cy"] >= fy0 + fh * 0.10:
+            return False
+        # Animal ears protrude into open air; clips/ribbons pinned onto hair have high overlap
+        if c["ov_ratio"] >= 0.58:
+            return False
+        return True
+
+    r_ear_cands = [c for c in comp_infos if c["side"] == "R" and _is_ear_candidate(c)]
+    l_ear_cands = [c for c in comp_infos if c["side"] == "L" and _is_ear_candidate(c)]
+
+    used_l: set[int] = set()
+    for rc in r_ear_cands:
+        best_idx = -1
+        best_score = 1e9
+        r_dx = abs(rc["cx"] - mid_x)
+        for li, lc in enumerate(l_ear_cands):
+            if li in used_l:
+                continue
+            area_ratio = rc["area"] / max(1.0, float(lc["area"]))
+            if not (0.45 <= area_ratio <= 2.2):
+                continue
+            dy0 = abs(rc["bb"][1] - lc["bb"][1])
+            dcy = abs(rc["cy"] - lc["cy"])
+            if dy0 > fh * 0.18 or dcy > fh * 0.18:
+                continue
+            l_dx = abs(lc["cx"] - mid_x)
+            dx_ratio = r_dx / max(1.0, l_dx)
+            if not (0.55 <= dx_ratio <= 1.8):
+                continue
+            score = abs(1.0 - area_ratio) + (dy0 + dcy) / fh + abs(1.0 - dx_ratio)
+            if score < best_score:
+                best_score = score
+                best_idx = li
+        if best_idx >= 0:
+            used_l.add(best_idx)
+            rc["bucket"] = "kemono_ear_R"
+            l_ear_cands[best_idx]["bucket"] = "kemono_ear_L"
+
+    # Assign all remaining non-ear components cleanly without cutting across MID2
+    for c in comp_infos:
+        if c["bucket"] is not None:
+            continue
+        if c["side"] == "CENTER":
+            c["bucket"] = "headgear_front"
+        elif c["side"] == "R":
+            c["bucket"] = "hairpin_R"
+        else:
+            c["bucket"] = "hairpin_L"
+
+    # Assemble RGBA buffers per bucket (preserving full anti-aliased edge pixels)
+    bucket_masks: dict[str, np.ndarray] = {}
+    for c in comp_infos:
+        b = c["bucket"]
+        if b not in bucket_masks:
+            bucket_masks[b] = np.zeros((H, W), dtype=bool)
+        bucket_masks[b][c["ys"], c["xs"]] = True
+
+    fg_any = headgear[:, :, 3] > 0
+    for b, m in bucket_masks.items():
+        # Include 2px soft alpha fringe (1..8) belonging solely to this bucket
+        m_dil = dilate_bool(m, 2) & fg_any
+        out = np.zeros_like(headgear)
+        out[m_dil] = headgear[m_dil]
+        if has_content(out, 20):
+            result[b] = out
+
+    summary = ", ".join(
+        f"{k}({sum(1 for c in comp_infos if c['bucket'] == k)} comps)"
+        for k in ("kemono_ear_R", "kemono_ear_L", "headgear_front", "hairpin_R", "hairpin_L")
+        if result[k] is not None
+    )
+    print(f"[Rig] Headgear classified (crown_y0={crown_y0:.0f}, mid_x={mid_x}): {summary or 'none'}")
+    return result
+
+
 def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_name: str, src_prefix: str = "./model/parts"):
     out_parts_dir = out_dir / "parts"
     out_parts_dir.mkdir(parents=True, exist_ok=True)
@@ -2228,6 +2535,7 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
     back_hair = load_optional(raw_dir, ["back_hair"], target_size)
     arms_sleeves = load_optional(raw_dir, ["arms_sleeves"], target_size)
     outerwear = load_optional(raw_dir, ["outerwear", "jacket_torso"], target_size)
+    outerwear = strip_outerwear_back_lining(outerwear, body_inner, master)
     acc_back = load_optional(raw_dir, ["accessories_back", "tail"], target_size)
     acc_front = load_optional(raw_dir, ["accessories_front"], target_size)
     hip_bag_plush = load_optional(raw_dir, ["hip_bag_plush"], target_size)
@@ -2236,6 +2544,7 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
     ears_human = load_optional(raw_dir, ["ears_human", "ears_human_earring"], target_size)
     hair_bangs = load_optional(raw_dir, ["hair_bangs"], target_size)
     hair_sides = load_optional(raw_dir, ["hair_sides"], target_size)
+    back_hair = trim_back_hair_duplicate_pigtails(back_hair, hair_sides, fb, MID2)
     features_neutral = load_optional(raw_dir, ["features_neutral"], target_size, m_low=24.0)
     eyes_iris_only = load_optional(raw_dir, ["eyes_iris_only"], target_size, m_low=24.0)
     expr_alt = load_optional(raw_dir, ["expr_alt"], target_size, m_low=24.0)
@@ -2327,9 +2636,19 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
 
     # Split symmetrical pairs
     arm_R, arm_L = split_lr(arms_sleeves, MID2) if arms_sleeves is not None else (None, None)
-    kemono_ear_R, kemono_ear_L = split_lr(headgear, MID2) if headgear is not None else (None, None)
     hair_side_R, hair_side_L = split_lr(hair_sides, MID2) if hair_sides is not None else (None, None)
     starry_R, starry_L = split_lr(eyes_starry, MID2) if eyes_starry is not None else (None, None)
+
+    # Character-agnostic component-level headgear classification:
+    # - True symmetric animal ears/horns above crown -> kemono_ear_R / kemono_ear_L (behind hair_bangs)
+    # - Whole center hats/caps/halos/crowns/clips -> headgear_front (ABOVE hair_bangs, never cut at MID2)
+    # - Side-mounted front hairpins/flowers/ribbons -> hairpin_R / hairpin_L (ABOVE hair_bangs & hair_sides)
+    hg_parts = classify_headgear_components(headgear, hair_bangs, hair_sides, fb, MID2)
+    kemono_ear_R = hg_parts["kemono_ear_R"]
+    kemono_ear_L = hg_parts["kemono_ear_L"]
+    headgear_front = hg_parts["headgear_front"]
+    hairpin_R = hg_parts["hairpin_R"]
+    hairpin_L = hg_parts["hairpin_L"]
 
     ear_R = ear_L = earring_R = earring_L = None
     if ears_human is not None:
@@ -2346,14 +2665,6 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
             earring_L = cand_L
         else:
             ear_L = mask_region(ears_human, xx2 >= MID2)
-
-    # Smart headgear z-placement: animal ears extending ABOVE hair_bangs sit behind bangs;
-    # hairclips/flowers pinned ON the bangs sit IN FRONT OF hair_bangs!
-    bangs_bb = bbox_of(hair_bangs) if hair_bangs is not None else None
-    hg_R_bb = bbox_of(kemono_ear_R) if has_content(kemono_ear_R) else None
-    hg_L_bb = bbox_of(kemono_ear_L) if has_content(kemono_ear_L) else None
-    hg_R_front = bool(bangs_bb and hg_R_bb and hg_R_bb[1] >= bangs_bb[1] + 6)
-    hg_L_front = bool(bangs_bb and hg_L_bb and hg_L_bb[1] >= bangs_bb[1] + 6)
 
     # Split generic accessories_front into left/right props if hip_bag_plush/camera_strap weren't separate
     if acc_front is not None and hip_bag_plush is None and camera_strap is None:
@@ -2390,8 +2701,8 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
         ("jacket_torso", outerwear, 10, "Outerwear Jacket", "外套主体", "body", auto_pivot(outerwear, 0.5, 0.12), 16, 16, None),
         ("hip_bag_plush", hip_bag_plush, 10, "Right Side Props", "右侧配饰与挂件", "accessory", auto_pivot(hip_bag_plush, 0.72, 0.08), 10, 16, None),
         ("camera_strap", camera_strap, 10, "Left Side Props / Strap", "左侧配饰与斜挎带", "accessory", auto_pivot(camera_strap, 0.25, 0.08), 12, 16, None),
-        ("kemono_ear_R", None if hg_R_front else kemono_ear_R, 10, "Right Headgear / Ear", "右侧头饰/兽耳", "accessory", auto_pivot(kemono_ear_R, 0.55, 0.85), 8, 8, None),
-        ("kemono_ear_L", None if hg_L_front else kemono_ear_L, 10, "Left Headgear / Ear", "左侧头饰/兽耳", "accessory", auto_pivot(kemono_ear_L, 0.45, 0.85), 8, 8, None),
+        ("kemono_ear_R", kemono_ear_R, 10, "Right Kemono Ear / Horn", "右侧兽耳/角", "accessory", auto_pivot(kemono_ear_R, 0.55, 0.85), 8, 8, None),
+        ("kemono_ear_L", kemono_ear_L, 10, "Left Kemono Ear / Horn", "左侧兽耳/角", "accessory", auto_pivot(kemono_ear_L, 0.45, 0.85), 8, 8, None),
         ("ear_R", ear_R, 6, "Right Ear", "右耳（反视差）", "head", auto_pivot(ear_R, 0.65, 0.5), 4, 4, None),
         ("ear_L", ear_L, 6, "Left Ear", "左耳（反视差）", "head", auto_pivot(ear_L, 0.35, 0.5), 4, 4, None),
         ("face_base", face_base, 10, "Earless Face Base", "无耳干净脸模", "head", head_pivot, 14, 14, None),
@@ -2425,8 +2736,9 @@ def process_rig(raw_dir: Path, out_dir: Path, verify_dir: Path | None, model_nam
         ("earring_R", earring_R, 6, "Right Dangling Earring", "右垂坠耳环", "accessory", auto_pivot(earring_R, 0.5, 0.08), 4, 6, None),
         ("earring_L", earring_L, 6, "Left Dangling Earring", "左垂坠耳环/流苏", "accessory", auto_pivot(earring_L, 0.5, 0.08), 4, 6, None),
         ("hair_bangs", hair_bangs, 10, "Front Bangs & Crown", "前刘海与发冠", "hair", auto_pivot(hair_bangs, 0.5, 0.12), 14, 12, None),
-        ("hairpin_R", kemono_ear_R if hg_R_front else None, 10, "Right Hairpin / Flower", "右侧发饰/发花", "accessory", auto_pivot(kemono_ear_R, 0.5, 0.5), 6, 6, None),
-        ("hairpin_L", kemono_ear_L if hg_L_front else None, 10, "Left Hairpin / Flower", "左侧发饰/发花", "accessory", auto_pivot(kemono_ear_L, 0.5, 0.5), 6, 6, None),
+        ("headgear_front", headgear_front, 10, "Top Headgear / Hat / Halo", "头饰/帽子/光环", "accessory", auto_pivot(headgear_front, 0.5, 0.72), 10, 8, None),
+        ("hairpin_R", hairpin_R, 10, "Right Hairpin / Ribbon", "右侧发饰/蝴蝶结", "accessory", auto_pivot(hairpin_R, 0.5, 0.5), 6, 6, None),
+        ("hairpin_L", hairpin_L, 10, "Left Hairpin / Ribbon", "左侧发饰/蝴蝶结", "accessory", auto_pivot(hairpin_L, 0.5, 0.5), 6, 6, None),
     ]
 
     parts = []

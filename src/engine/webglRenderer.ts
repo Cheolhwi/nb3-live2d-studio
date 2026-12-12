@@ -1,12 +1,19 @@
-import type { ArtMeshNode, BoneOverrideMap, DeformerTree } from '../types/deformerTree';
+import type { ArtMeshNode, BoneOverrideMap, DeformerNode, DeformerTree, PartColorTint } from '../types/deformerTree';
 import type { Live2DPartMeta, ParamValues, RenderOptions, RigManifest } from '../types/live2d';
 import { compileAutoDeformerTree } from './autoRigCompiler';
 import {
+  applyGlueBindings,
   evaluateArtMesh,
   evaluateDeformerStates,
   type EvaluatedArtMeshResult,
   type EvaluatedDeformerTree,
 } from './deformerEvaluator';
+
+export interface EffectiveDrawOrderInfo {
+  base: number;
+  offset: number;
+  effective: number;
+}
 
 export interface CanvasProjection {
   canvasWidth: number;
@@ -106,7 +113,73 @@ interface RenderDrawItem {
   part: LoadedPart;
   meshNode: ArtMeshNode;
   evalResult: EvaluatedArtMeshResult;
+  effectiveDrawOrder: number;
   orderIdx: number;
+}
+
+const DEFAULT_MULTIPLY_COLOR: readonly [number, number, number, number] = [1, 1, 1, 1];
+const DEFAULT_SCREEN_COLOR: readonly [number, number, number, number] = [0, 0, 0, 1];
+
+function clamp01(v: number): number {
+  return v <= 0 ? 0 : v >= 1 ? 1 : v;
+}
+
+function composePartColors(
+  part: LoadedPart,
+  meshNode: ArtMeshNode | undefined,
+  options: RenderOptions
+): {
+  multiplyColor: [number, number, number, number];
+  screenColor: [number, number, number, number];
+} {
+  let mulR = 1;
+  let mulG = 1;
+  let mulB = 1;
+  let scrR = 0;
+  let scrG = 0;
+  let scrB = 0;
+
+  const applyTint = (
+    mc: readonly [number, number, number, number] | undefined,
+    sc: readonly [number, number, number, number] | undefined
+  ): void => {
+    if (mc) {
+      const a = clamp01(mc[3]);
+      if (a > 0) {
+        mulR *= 1 + (clamp01(mc[0]) - 1) * a;
+        mulG *= 1 + (clamp01(mc[1]) - 1) * a;
+        mulB *= 1 + (clamp01(mc[2]) - 1) * a;
+      }
+    }
+    if (sc) {
+      const a = clamp01(sc[3]);
+      if (a > 0) {
+        const sr = clamp01(sc[0]) * a;
+        const sg = clamp01(sc[1]) * a;
+        const sb = clamp01(sc[2]) * a;
+        scrR = 1 - (1 - scrR) * (1 - sr);
+        scrG = 1 - (1 - scrG) * (1 - sg);
+        scrB = 1 - (1 - scrB) * (1 - sb);
+      }
+    }
+  };
+
+  const allTint: PartColorTint | undefined = options.groupTints?.all;
+  if (allTint) {
+    applyTint(allTint.multiplyColor, allTint.screenColor);
+  }
+  const groupTint: PartColorTint | undefined = options.groupTints?.[part.meta.group];
+  if (groupTint) {
+    applyTint(groupTint.multiplyColor, groupTint.screenColor);
+  }
+  if (meshNode && (meshNode.multiplyColor || meshNode.screenColor)) {
+    applyTint(meshNode.multiplyColor, meshNode.screenColor);
+  }
+
+  return {
+    multiplyColor: [clamp01(mulR), clamp01(mulG), clamp01(mulB), 1.0],
+    screenColor: [clamp01(scrR), clamp01(scrG), clamp01(scrB), 1.0],
+  };
 }
 
 const VERT_SRC = `#version 300 es
@@ -152,6 +225,8 @@ uniform float u_opacity;
 uniform float u_alphaCutoff;
 uniform float u_cheekBlush;
 uniform float u_sparkleBoost;
+uniform vec4 u_multiplyColor;
+uniform vec4 u_screenColor;
 uniform int u_mode; // 0 = normal, 1 = wireframe, 2 = stencil-mask, 3 = cast-shadow
 
 out vec4 outColor;
@@ -193,6 +268,11 @@ void main() {
     float blush = (smoothstep(0.24, 0.02, dL) + smoothstep(0.24, 0.02, dR)) * u_cheekBlush * 0.34;
     c.rgb = mix(c.rgb, vec3(1.0, 0.46, 0.56), clamp(blush, 0.0, 0.44));
   }
+
+  vec3 mulRgb = mix(vec3(1.0), u_multiplyColor.rgb, clamp(u_multiplyColor.a, 0.0, 1.0));
+  vec3 scrRgb = u_screenColor.rgb * clamp(u_screenColor.a, 0.0, 1.0);
+  c.rgb = clamp(c.rgb * mulRgb, 0.0, 1.0);
+  c.rgb = clamp(1.0 - (1.0 - c.rgb) * (1.0 - scrRgb), 0.0, 1.0);
 
   float finalA = c.a * u_opacity;
   outColor = vec4(c.rgb * finalA, finalA);
@@ -267,6 +347,8 @@ const EXPLODE_VECTORS: Record<string, [number, number]> = {
   earring_L: [165, -20],
   hairpin_R: [-145, -135],
   hairpin_L: [145, -135],
+  headgear_front: [0, -185],
+  headgear_back: [0, -195],
   face_base: [0, -45],
   nose: [0, -40],
   hair_side_R: [-150, -90],
@@ -287,6 +369,7 @@ export class Live2DWebGLRenderer {
   private artMeshMap = new Map<string, ArtMeshNode>();
   private latestEvalStates: EvaluatedDeformerTree | null = null;
   private latestProjection: CanvasProjection | null = null;
+  private effectiveDrawOrders: Record<string, EffectiveDrawOrderInfo> = {};
   private disposed = false;
 
   private uCanvasSize: WebGLUniformLocation;
@@ -299,6 +382,8 @@ export class Live2DWebGLRenderer {
   private uAlphaCutoff: WebGLUniformLocation;
   private uCheekBlush: WebGLUniformLocation;
   private uSparkleBoost: WebGLUniformLocation;
+  private uMultiplyColor: WebGLUniformLocation;
+  private uScreenColor: WebGLUniformLocation;
   private uMode: WebGLUniformLocation;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -324,6 +409,8 @@ export class Live2DWebGLRenderer {
     this.uAlphaCutoff = gl.getUniformLocation(this.program, 'u_alphaCutoff')!;
     this.uCheekBlush = gl.getUniformLocation(this.program, 'u_cheekBlush')!;
     this.uSparkleBoost = gl.getUniformLocation(this.program, 'u_sparkleBoost')!;
+    this.uMultiplyColor = gl.getUniformLocation(this.program, 'u_multiplyColor')!;
+    this.uScreenColor = gl.getUniformLocation(this.program, 'u_screenColor')!;
     this.uMode = gl.getUniformLocation(this.program, 'u_mode')!;
   }
 
@@ -340,6 +427,7 @@ export class Live2DWebGLRenderer {
     this.parts = [];
     this.partMap.clear();
     this.latestEvalStates = null;
+    this.effectiveDrawOrders = {};
 
     const resolvedTree = manifest.deformerTree ?? compileAutoDeformerTree(manifest);
     this.setDeformerTree(resolvedTree);
@@ -434,10 +522,181 @@ export class Live2DWebGLRenderer {
   }
 
   /**
+   * Incrementally loads or replaces a single part (e.g. an AI-generated hand-swap overlay)
+   * without tearing down existing GPU textures or flashing the stage blank.
+   */
+  public async upsertPart(
+    meta: Live2DPartMeta,
+    artMesh?: ArtMeshNode,
+    deformer?: DeformerNode
+  ): Promise<void> {
+    if (this.disposed) return;
+    const gl = this.gl;
+    const img = await loadImage(meta.src);
+    if (this.disposed) return;
+
+    // Clean up previous GL resources if replacing an existing part with the same id
+    const existingIdx = this.parts.findIndex((p) => p.meta.id === meta.id);
+    if (existingIdx >= 0) {
+      const old = this.parts[existingIdx];
+      gl.deleteTexture(old.texture);
+      gl.deleteBuffer(old.vertexBuffer);
+      gl.deleteBuffer(old.uvBuffer);
+      gl.deleteBuffer(old.indexBuffer);
+      gl.deleteBuffer(old.wireIndexBuffer);
+      this.parts.splice(existingIdx, 1);
+      this.partMap.delete(meta.id);
+    }
+
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+
+    const cols = Math.max(2, meta.meshCols);
+    const rows = Math.max(2, meta.meshRows);
+    const vertCount = (cols + 1) * (rows + 1);
+    const basePositions = new Float32Array(vertCount * 2);
+    const deformedPositions = new Float32Array(vertCount * 2);
+    const uvs = new Float32Array(vertCount * 2);
+
+    let ptr = 0;
+    for (let r = 0; r <= rows; r++) {
+      const v = r / rows;
+      const y = meta.bounds.y + v * meta.bounds.h;
+      for (let c = 0; c <= cols; c++) {
+        const u = c / cols;
+        const x = meta.bounds.x + u * meta.bounds.w;
+        basePositions[ptr] = x;
+        basePositions[ptr + 1] = y;
+        deformedPositions[ptr] = x;
+        deformedPositions[ptr + 1] = y;
+        uvs[ptr] = u;
+        uvs[ptr + 1] = v;
+        ptr += 2;
+      }
+    }
+
+    const indices: number[] = [];
+    const wireIndices: number[] = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const tl = r * (cols + 1) + c;
+        const tr = tl + 1;
+        const bl = tl + (cols + 1);
+        const br = bl + 1;
+        indices.push(tl, bl, tr, tr, bl, br);
+        wireIndices.push(tl, tr, tr, br, br, bl, bl, tl, tl, br);
+      }
+    }
+
+    const vertexBuffer = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, deformedPositions, gl.DYNAMIC_DRAW);
+
+    const uvBuffer = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, uvs, gl.STATIC_DRAW);
+
+    const indexBuffer = gl.createBuffer()!;
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+
+    const wireIndexBuffer = gl.createBuffer()!;
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIndexBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(wireIndices), gl.STATIC_DRAW);
+
+    const loaded: LoadedPart = {
+      meta: { ...meta },
+      texture: tex,
+      vertexBuffer,
+      uvBuffer,
+      indexBuffer,
+      wireIndexBuffer,
+      indexCount: indices.length,
+      wireIndexCount: wireIndices.length,
+      cols,
+      rows,
+      basePositions,
+      deformedPositions,
+      uvs,
+    };
+    this.parts.push(loaded);
+    this.parts.sort((a, b) => a.meta.zIndex - b.meta.zIndex);
+    this.partMap.set(meta.id, loaded);
+
+    if (this.manifest) {
+      this.manifest = {
+        ...this.manifest,
+        parts: [...this.manifest.parts.filter((p) => p.id !== meta.id), { ...meta }],
+      };
+    }
+    if (this.deformerTree && (artMesh || deformer)) {
+      const nextDeformers = deformer
+        ? [...this.deformerTree.deformers.filter((d) => d.id !== deformer.id), deformer]
+        : this.deformerTree.deformers;
+      const nextMeshes = artMesh
+        ? [...this.deformerTree.artMeshes.filter((m) => m.partId !== meta.id), artMesh]
+        : this.deformerTree.artMeshes;
+      this.setDeformerTree({
+        ...this.deformerTree,
+        deformers: nextDeformers,
+        artMeshes: nextMeshes,
+      });
+    }
+  }
+
+  /**
+   * Incrementally removes a single part from the live WebGL renderer without reloading the model.
+   */
+  public removePart(partId: string, deformerId?: string): void {
+    const idx = this.parts.findIndex((p) => p.meta.id === partId);
+    if (idx >= 0) {
+      const gl = this.gl;
+      const old = this.parts[idx];
+      gl.deleteTexture(old.texture);
+      gl.deleteBuffer(old.vertexBuffer);
+      gl.deleteBuffer(old.uvBuffer);
+      gl.deleteBuffer(old.indexBuffer);
+      gl.deleteBuffer(old.wireIndexBuffer);
+      this.parts.splice(idx, 1);
+      this.partMap.delete(partId);
+    }
+    if (this.manifest) {
+      this.manifest = {
+        ...this.manifest,
+        parts: this.manifest.parts.filter((p) => p.id !== partId),
+      };
+    }
+    if (this.deformerTree) {
+      const dropDefId = deformerId || `D_swap_${partId}`;
+      this.setDeformerTree({
+        ...this.deformerTree,
+        deformers: this.deformerTree.deformers.filter((d) => d.id !== dropDefId),
+        artMeshes: this.deformerTree.artMeshes.filter((m) => m.partId !== partId),
+      });
+    }
+  }
+
+  /**
    * Swaps the active DeformerTree in place for live Keyform editing without reloading GPU textures.
    */
   public setDeformerTree(tree: DeformerTree): void {
-    this.deformerTree = tree;
+    // Normalize any legacy/malformed rotation deformer missing `origin` (fallback to `pivot` or [0, 0])
+    const normalizedDeformers = tree.deformers.map((d) => {
+      if (d.type === 'rotation' && !Array.isArray(d.origin)) {
+        const legacyPivot = (d as unknown as { pivot?: [number, number] }).pivot;
+        return {
+          ...d,
+          origin: Array.isArray(legacyPivot) ? legacyPivot : ([0, 0] as [number, number]),
+        };
+      }
+      return d;
+    });
+    this.deformerTree = { ...tree, deformers: normalizedDeformers };
     this.artMeshMap.clear();
     for (let i = 0; i < tree.artMeshes.length; i++) {
       const m = tree.artMeshes[i];
@@ -455,6 +714,10 @@ export class Live2DWebGLRenderer {
 
   public getCanvasProjection(): CanvasProjection | null {
     return this.latestProjection;
+  }
+
+  public getEffectiveDrawOrders(): Record<string, EffectiveDrawOrderInfo> {
+    return this.effectiveDrawOrders;
   }
 
   public getPartLiveVertices(
@@ -513,7 +776,9 @@ export class Live2DWebGLRenderer {
     sparkleBoost: number,
     mode: 0 | 1 | 2 | 3,
     offsetX = 0,
-    offsetY = 0
+    offsetY = 0,
+    multiplyColor: readonly [number, number, number, number] = DEFAULT_MULTIPLY_COLOR,
+    screenColor: readonly [number, number, number, number] = DEFAULT_SCREEN_COLOR
   ): void {
     const gl = this.gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, part.vertexBuffer);
@@ -533,6 +798,20 @@ export class Live2DWebGLRenderer {
     gl.uniform1f(this.uAlphaCutoff, 0.3);
     gl.uniform1f(this.uCheekBlush, cheekBlush);
     gl.uniform1f(this.uSparkleBoost, sparkleBoost);
+    gl.uniform4f(
+      this.uMultiplyColor,
+      multiplyColor[0],
+      multiplyColor[1],
+      multiplyColor[2],
+      multiplyColor[3]
+    );
+    gl.uniform4f(
+      this.uScreenColor,
+      screenColor[0],
+      screenColor[1],
+      screenColor[2],
+      screenColor[3]
+    );
     gl.uniform1i(this.uMode, mode);
 
     if (mode === 1) {
@@ -548,7 +827,9 @@ export class Live2DWebGLRenderer {
     params: ParamValues,
     options: RenderOptions,
     _timeSec = 0,
-    boneOverrides?: BoneOverrideMap
+    boneOverrides?: BoneOverrideMap,
+    drawOrderOverrides?: Record<string, number>,
+    partOpacityOverrides?: Record<string, number>
   ): void {
     const gl = this.gl;
     const manifest = this.manifest;
@@ -606,6 +887,7 @@ export class Live2DWebGLRenderer {
     const canvasSize: readonly [number, number] = [manifest.canvasWidth, manifest.canvasHeight];
     const evalMap = new Map<string, EvaluatedArtMeshResult>();
     const drawItems: RenderDrawItem[] = new Array(this.parts.length);
+    const effectiveDrawOrders: Record<string, EffectiveDrawOrderInfo> = {};
 
     for (let i = 0; i < this.parts.length; i++) {
       const part = this.parts[i];
@@ -634,12 +916,40 @@ export class Live2DWebGLRenderer {
         canvasSize
       );
       evalMap.set(part.meta.id, evalResult);
-      drawItems[i] = { part, meshNode, evalResult, orderIdx: i };
+
+      const overrideOffsetRaw = drawOrderOverrides?.[part.meta.id];
+      const overrideOffset =
+        overrideOffsetRaw !== undefined && Number.isFinite(overrideOffsetRaw)
+          ? overrideOffsetRaw
+          : 0;
+      const effectiveDrawOrder = evalResult.drawOrder + overrideOffset;
+      effectiveDrawOrders[part.meta.id] = {
+        base: meshNode.baseDrawOrder,
+        offset: effectiveDrawOrder - meshNode.baseDrawOrder,
+        effective: effectiveDrawOrder,
+      };
+      drawItems[i] = { part, meshNode, evalResult, effectiveDrawOrder, orderIdx: i };
+    }
+    this.effectiveDrawOrders = effectiveDrawOrders;
+
+    // 2B. Apply Cubism-style Glue seam bindings in world space BEFORE uploading buffers to WebGL
+    if (
+      tree.glues &&
+      tree.glues.length > 0 &&
+      options.enableGlue !== false &&
+      options.explode <= 0.001
+    ) {
+      const worldMap = new Map<string, Float32Array>();
+      for (let i = 0; i < this.parts.length; i++) {
+        const p = this.parts[i];
+        worldMap.set(p.meta.id, p.deformedPositions);
+      }
+      applyGlueBindings(worldMap, tree.glues, true);
     }
 
-    // 3. Dynamically sort parts by evaluated drawOrder (stable tie-break by baseDrawOrder)
+    // 3. Dynamically sort parts by evaluated effectiveDrawOrder (stable tie-break by baseDrawOrder)
     drawItems.sort((a, b) => {
-      const d = a.evalResult.drawOrder - b.evalResult.drawOrder;
+      const d = a.effectiveDrawOrder - b.effectiveDrawOrder;
       if (d !== 0) return d;
       const bd = a.meshNode.baseDrawOrder - b.meshNode.baseDrawOrder;
       if (bd !== 0) return bd;
@@ -653,9 +963,14 @@ export class Live2DWebGLRenderer {
 
     // 4. Draw parts in dynamic drawOrder with Stencil clipping
     for (let i = 0; i < drawItems.length; i++) {
-      const { part, evalResult } = drawItems[i];
-      if (!part.meta.visible) continue;
-      if (evalResult.opacity <= 0.004) continue;
+      const { part, meshNode, evalResult } = drawItems[i];
+      const motionOp = partOpacityOverrides?.[part.meta.id];
+      const effectiveOpacity =
+        motionOp !== undefined ? evalResult.opacity * motionOp : evalResult.opacity;
+      if (motionOp === undefined && !part.meta.visible) continue;
+      if (effectiveOpacity <= 0.004) continue;
+
+      const { multiplyColor, screenColor } = composePartColors(part, meshNode, options);
 
       if (part.meta.clipBy) {
         const maskPart = this.partMap.get(part.meta.clipBy);
@@ -673,20 +988,28 @@ export class Live2DWebGLRenderer {
           gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
           this.drawPartMesh(
             part,
-            evalResult.opacity,
+            effectiveOpacity,
             evalResult.cheekBlush,
             evalResult.sparkleBoost,
-            0
+            0,
+            0,
+            0,
+            multiplyColor,
+            screenColor
           );
           gl.disable(gl.STENCIL_TEST);
         }
       } else {
         this.drawPartMesh(
           part,
-          evalResult.opacity,
+          effectiveOpacity,
           evalResult.cheekBlush,
           evalResult.sparkleBoost,
-          0
+          0,
+          0,
+          0,
+          multiplyColor,
+          screenColor
         );
       }
 
@@ -730,14 +1053,36 @@ export class Live2DWebGLRenderer {
           const tp = this.partMap.get(tid);
           const tst = tp ? evalMap.get(tid) : undefined;
           if (tp && tp.meta.visible && tst && tst.opacity > 0.02) {
-            this.drawPartMesh(tp, tst.opacity * 0.24, 0, 0, 0);
+            const tColors = composePartColors(tp, this.artMeshMap.get(tid), options);
+            this.drawPartMesh(
+              tp,
+              tst.opacity * 0.24,
+              0,
+              0,
+              0,
+              0,
+              0,
+              tColors.multiplyColor,
+              tColors.screenColor
+            );
           }
         }
         for (const bid of ['brow_R', 'brow_L']) {
           const bp = this.partMap.get(bid);
           const bst = bp ? evalMap.get(bid) : undefined;
           if (bp && bp.meta.visible && bst && bst.opacity > 0.02) {
-            this.drawPartMesh(bp, bst.opacity * 0.66, 0, 0, 0);
+            const bColors = composePartColors(bp, this.artMeshMap.get(bid), options);
+            this.drawPartMesh(
+              bp,
+              bst.opacity * 0.66,
+              0,
+              0,
+              0,
+              0,
+              0,
+              bColors.multiplyColor,
+              bColors.screenColor
+            );
           }
         }
         gl.disable(gl.STENCIL_TEST);

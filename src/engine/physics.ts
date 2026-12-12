@@ -212,11 +212,11 @@ export class Live2DPhysicsEngine {
       const breezeBack = Math.sin(this.elapsed * 1.42 - 0.75) * 0.048 + Math.sin(this.elapsed * 2.65 - 0.75) * 0.014;
 
       const headGravityTilt = (-out.ParamAngleZ / 30) * 0.72 + (-out.ParamBodyAngleZ / 15) * 0.35;
-      const backHairGravityTilt = (-out.ParamAngleZ / 30) * 0.55 + (-out.ParamBodyAngleZ / 15) * 0.25;
+      const backHairGravityTilt = (-out.ParamAngleZ / 30) * 0.68 + (-out.ParamBodyAngleZ / 15) * 0.32;
       const hairVerticalFlutter = Math.max(-6, Math.min(6, vBodyY * 0.45));
       const hairFrontImpulse = (-vx * 0.016 - vz * 0.024 - vbz * 0.026) * 15 + hairVerticalFlutter * 0.8;
       const hairSideImpulse = (-vx * 0.017 - vbx * 0.018 - vz * 0.024 - vbz * 0.030) * 16 + hairVerticalFlutter;
-      const backHairImpulse = (-vx * 0.011 - vbx * 0.036 - vz * 0.018 - vbz * 0.028) * 14 + hairVerticalFlutter * 0.7;
+      const backHairImpulse = (-vx * 0.016 - vbx * 0.034 - vz * 0.024 - vbz * 0.030) * 15.5 + hairVerticalFlutter * 0.85;
 
       // Soft tanh saturation prevents flat-clipping snaps on rapid head shakes while staying strictly inside [-1.15, 1.15]
       const clampPhys = (v: number): number =>
