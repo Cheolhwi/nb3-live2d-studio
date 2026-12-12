@@ -19,6 +19,7 @@ import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { loadLocalEnv } from '../scripts/nb3_client.mjs';
 import { runAutoDecompose } from '../scripts/auto_decompose.mjs';
+import { createKimodoBridge } from './kimodoBridge.mjs';
 
 loadLocalEnv();
 
@@ -31,13 +32,15 @@ const PORT = parseInt(process.env.PORT || '8787', 10);
 fs.mkdirSync(MODELS_DIR, { recursive: true });
 fs.mkdirSync(JOBS_TMP_DIR, { recursive: true });
 
+const kimodoBridge = createKimodoBridge(ROOT);
+
 const jobs = new Map();
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
   });
   res.end(JSON.stringify(data));
@@ -170,7 +173,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type',
     });
     res.end();
@@ -502,8 +505,21 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (await kimodoBridge.handleRoute(req, res, url, { sendJson, readBody })) {
+    return;
+  }
+
   return sendJson(res, 404, { error: 'Not found' });
 });
+
+function shutdown() {
+  kimodoBridge.stop();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`[NB3 Live2D Server] Listening on http://127.0.0.1:${PORT}`);

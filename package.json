@@ -8,6 +8,9 @@
     "server": "node server/index.mjs",
     "studio": "trap 'kill 0' INT TERM EXIT; node server/index.mjs & vite",
     "decompose": "node scripts/auto_decompose.mjs",
+    "kimodo:install": "bash scripts/install_kimodo_m5.sh",
+    "kimodo:server": "bash -c 'PY=.kimodo/venv/bin/python; [ -x \"$PY\" ] || PY=/Users/cheolhwi/.omlx/bin/omlx-cluster-python; exec \"$PY\" scripts/kimodo_server.py --port 8788'",
+    "kimodo:verify": "node scripts/verify_kimodo_m5.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview"
   },
