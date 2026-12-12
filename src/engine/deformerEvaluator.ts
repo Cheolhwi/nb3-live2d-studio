@@ -1,5 +1,7 @@
 import type {
   ArtMeshNode,
+  BoneOverride,
+  BoneOverrideMap,
   DeformerNode,
   DeformerTree,
   RotationDeformer,
@@ -274,6 +276,12 @@ function evalCubicWeights1D(t: number, out: Float64Array, offset: number): void 
 
 const SCRATCH_BERNSTEIN = new Float64Array(8);
 const SCRATCH_DISP = new Float64Array(2);
+const SCRATCH_PT = new Float64Array(2);
+const SCRATCH_SKIN_CUR = new Float64Array(2);
+const SCRATCH_SKIN_XP = new Float64Array(2);
+const SCRATCH_SKIN_XM = new Float64Array(2);
+const SCRATCH_SKIN_YP = new Float64Array(2);
+const SCRATCH_SKIN_YM = new Float64Array(2);
 
 /**
  * Internal allocation-free warp displacement evaluator writing `[dx, dy]` into `out[0..1]`.
@@ -396,7 +404,8 @@ function buildAncestorChain(
 function evaluateRotationDeformer(
   node: RotationDeformer,
   params: Partial<ParamValues>,
-  parentChain: string[]
+  parentChain: string[],
+  override?: BoneOverride
 ): EvaluatedRotationState {
   let tx = 0;
   let ty = 0;
@@ -441,6 +450,40 @@ function evaluateRotationDeformer(
     scaleX *= bScaleX;
     scaleY *= bScaleY;
     opacity *= bOpacity;
+  }
+
+  if (override) {
+    if (override.mode === 'override') {
+      if (override.tx !== undefined && Number.isFinite(override.tx)) tx = override.tx;
+      if (override.ty !== undefined && Number.isFinite(override.ty)) ty = override.ty;
+      if (override.angleDeg !== undefined && Number.isFinite(override.angleDeg)) {
+        angleDeg = override.angleDeg;
+      }
+      if (override.scaleX !== undefined && Number.isFinite(override.scaleX)) {
+        scaleX = override.scaleX;
+      }
+      if (override.scaleY !== undefined && Number.isFinite(override.scaleY)) {
+        scaleY = override.scaleY;
+      }
+      if (override.opacity !== undefined && Number.isFinite(override.opacity)) {
+        opacity = override.opacity;
+      }
+    } else {
+      if (override.tx !== undefined && Number.isFinite(override.tx)) tx += override.tx;
+      if (override.ty !== undefined && Number.isFinite(override.ty)) ty += override.ty;
+      if (override.angleDeg !== undefined && Number.isFinite(override.angleDeg)) {
+        angleDeg += override.angleDeg;
+      }
+      if (override.scaleX !== undefined && Number.isFinite(override.scaleX)) {
+        scaleX *= override.scaleX;
+      }
+      if (override.scaleY !== undefined && Number.isFinite(override.scaleY)) {
+        scaleY *= override.scaleY;
+      }
+      if (override.opacity !== undefined && Number.isFinite(override.opacity)) {
+        opacity *= override.opacity;
+      }
+    }
   }
 
   const angleRad = angleDeg * DEG_TO_RAD;
@@ -511,10 +554,13 @@ function evaluateWarpDeformer(
 /**
  * Evaluates all deformers in the tree ONCE per frame, returning each deformer's active
  * combined TRS or warp grid state, a fast node lookup map, and cycle-safe ancestor chains.
+ * Optional `boneOverrides` apply direct per-RotationDeformer additive or override TRS/opacity
+ * transforms on top of evaluated keyform poses.
  */
 export function evaluateDeformerStates(
   tree: DeformerTree,
-  params: Partial<ParamValues>
+  params: Partial<ParamValues>,
+  boneOverrides?: BoneOverrideMap
 ): EvaluatedDeformerTree {
   const nodeMap = new Map<string, DeformerNode>();
   for (let i = 0; i < tree.deformers.length; i++) {
@@ -527,7 +573,10 @@ export function evaluateDeformerStates(
     const node = tree.deformers[i];
     const parentChain = buildAncestorChain(node, nodeMap);
     if (node.type === 'rotation') {
-      states.set(node.id, evaluateRotationDeformer(node, params, parentChain));
+      states.set(
+        node.id,
+        evaluateRotationDeformer(node, params, parentChain, boneOverrides?.[node.id])
+      );
     } else {
       states.set(node.id, evaluateWarpDeformer(node, params, parentChain));
     }
@@ -606,10 +655,97 @@ function resolveArtMeshChain(
 }
 
 /**
+ * Allocation-free float64 evaluation of a pre-resolved deformer chain, writing `[x, y]` into `out`.
+ */
+function applyResolvedChainInto(
+  x: number,
+  y: number,
+  steps: readonly ResolvedChainStep[],
+  out: Float64Array
+): void {
+  let px = x;
+  let py = y;
+  for (let s = 0; s < steps.length; s++) {
+    const step = steps[s];
+    const node = step.node;
+    const st = step.state;
+    if (st.type === 'rotation' && node.type === 'rotation') {
+      const ox = node.origin[0];
+      const oy = node.origin[1];
+      const lx = (px - ox) * st.scaleX;
+      const ly = (py - oy) * st.scaleY;
+      px = ox + (lx * st.cos - ly * st.sin) + st.tx;
+      py = oy + (lx * st.sin + ly * st.cos) + st.ty;
+    } else if (st.type === 'warp' && node.type === 'warp') {
+      const b = node.bounds;
+      const u = b.w !== 0 ? (px - b.x) / b.w : 0;
+      const vv = b.h !== 0 ? (py - b.y) / b.h : 0;
+      evalWarpDisplacementInto(u, vv, node.cols, node.rows, st.dx, st.dy, node.interp, SCRATCH_DISP);
+      px += SCRATCH_DISP[0];
+      py += SCRATCH_DISP[1];
+    }
+  }
+  out[0] = px;
+  out[1] = py;
+}
+
+interface ResolvedSkinningContext {
+  boneChains: ResolvedChainStep[][];
+  boneOpacities: number[];
+  preSkinSteps: ResolvedChainStep[];
+  preSkinOpacity: number;
+}
+
+/**
+ * Pre-resolves bone ancestor chains and any local pre-skinning deformer steps
+ * (such as `D_body_inner` / `D_jacket` sitting under a shared ancestor like `D_body_sway`
+ * without double-applying shared ancestors already included in each bone chain).
+ */
+function resolveSkinningContext(
+  meshNode: ArtMeshNode,
+  chainSteps: readonly ResolvedChainStep[],
+  states: Map<string, EvaluatedDeformerState>,
+  nodeMap: Map<string, DeformerNode>
+): ResolvedSkinningContext | null {
+  const skinning = meshNode.skinning;
+  if (!skinning || skinning.boneIds.length === 0 || skinning.influencesPerVertex <= 0) {
+    return null;
+  }
+
+  const boneCount = skinning.boneIds.length;
+  const boneChains: ResolvedChainStep[][] = new Array(boneCount);
+  const boneOpacities: number[] = new Array(boneCount);
+  const boneNodeSet = new Set<string>();
+
+  for (let b = 0; b < boneCount; b++) {
+    const bChain = resolveArtMeshChain(skinning.boneIds[b], states, nodeMap);
+    boneChains[b] = bChain;
+    let op = 1;
+    for (let s = 0; s < bChain.length; s++) {
+      boneNodeSet.add(bChain[s].node.id);
+      op *= bChain[s].state.opacity;
+    }
+    boneOpacities[b] = op;
+  }
+
+  const preSkinSteps: ResolvedChainStep[] = [];
+  let preSkinOpacity = 1;
+  for (let s = 0; s < chainSteps.length; s++) {
+    const step = chainSteps[s];
+    if (boneNodeSet.has(step.node.id)) break;
+    preSkinSteps.push(step);
+    preSkinOpacity *= step.state.opacity;
+  }
+
+  return { boneChains, boneOpacities, preSkinSteps, preSkinOpacity };
+}
+
+/**
  * Evaluates an ArtMesh node:
  * 1. Combines all `meshNode.bindings` (per-vertex deltas, coarse-grid warp deltas, local TRS,
  *    opacity, drawOrderOffset, cheekBlush, sparkleBoost).
- * 2. Transforms every vertex in float64 through `meshNode.parentDeformerId`'s ancestor chain.
+ * 2. Transforms every vertex in float64 through `meshNode.parentDeformerId`'s ancestor chain
+ *    (or multi-bone Linear Blend Skinning when `meshNode.skinning` is present).
  * 3. Adds `explodeOffset` and writes the final vertex positions into `outPositions`.
  */
 export function evaluateArtMesh(
@@ -762,11 +898,17 @@ export function evaluateArtMesh(
 
   // Pre-resolve deformer ancestor chain once for this ArtMesh
   const chainSteps = resolveArtMeshChain(meshNode.parentDeformerId, states, nodeMap);
+  const skinCtx = resolveSkinningContext(meshNode, chainSteps, states, nodeMap);
+  const skinning = skinCtx !== null ? meshNode.skinning! : null;
+
   let chainOpacity = 1;
-  for (let s = 0; s < chainSteps.length; s++) {
-    chainOpacity *= chainSteps[s].state.opacity;
+  if (skinCtx === null) {
+    for (let s = 0; s < chainSteps.length; s++) {
+      chainOpacity *= chainSteps[s].state.opacity;
+    }
   }
 
+  const boneWeightTotals = skinCtx !== null ? new Float64Array(skinCtx.boneChains.length) : null;
   const expX = explodeOffset[0];
   const expY = explodeOffset[1];
   const stepCount = chainSteps.length;
@@ -802,31 +944,87 @@ export function evaluateArtMesh(
       y = pivotY + (lx * localSin + ly * localCos) + localTy;
     }
 
-    // 4. Parent deformer chain (bottom-up in float64 precision)
-    for (let s = 0; s < stepCount; s++) {
-      const step = chainSteps[s];
-      const node = step.node;
-      const st = step.state;
-      if (st.type === 'rotation' && node.type === 'rotation') {
-        const ox = node.origin[0];
-        const oy = node.origin[1];
-        const lx = (x - ox) * st.scaleX;
-        const ly = (y - oy) * st.scaleY;
-        x = ox + (lx * st.cos - ly * st.sin) + st.tx;
-        y = oy + (lx * st.sin + ly * st.cos) + st.ty;
-      } else if (st.type === 'warp' && node.type === 'warp') {
-        const b = node.bounds;
-        const u = b.w !== 0 ? (x - b.x) / b.w : 0;
-        const vv = b.h !== 0 ? (y - b.y) / b.h : 0;
-        evalWarpDisplacementInto(u, vv, node.cols, node.rows, st.dx, st.dy, node.interp, SCRATCH_DISP);
-        x += SCRATCH_DISP[0];
-        y += SCRATCH_DISP[1];
+    // 4. Multi-bone LBS skinning OR single parent deformer chain (bottom-up in float64)
+    if (skinCtx !== null && skinning !== null) {
+      const inf = skinning.influencesPerVertex;
+      const sBase = v * inf;
+      if (sBase + inf <= skinning.boneIndices.length && sBase + inf <= skinning.boneWeights.length) {
+        if (skinCtx.preSkinSteps.length > 0) {
+          applyResolvedChainInto(x, y, skinCtx.preSkinSteps, SCRATCH_PT);
+          x = SCRATCH_PT[0];
+          y = SCRATCH_PT[1];
+        }
+        let sumX = 0;
+        let sumY = 0;
+        let wSum = 0;
+        for (let k = 0; k < inf; k++) {
+          const w = skinning.boneWeights[sBase + k];
+          if (!Number.isFinite(w) || w === 0) continue;
+          const bIdx = skinning.boneIndices[sBase + k];
+          const bChain = skinCtx.boneChains[bIdx];
+          if (bChain && bChain.length > 0) {
+            applyResolvedChainInto(x, y, bChain, SCRATCH_PT);
+            sumX += w * SCRATCH_PT[0];
+            sumY += w * SCRATCH_PT[1];
+          } else {
+            sumX += w * x;
+            sumY += w * y;
+          }
+          wSum += w;
+          if (boneWeightTotals !== null && bIdx >= 0 && bIdx < boneWeightTotals.length) {
+            boneWeightTotals[bIdx] += w;
+          }
+        }
+        if (wSum > 1e-9) {
+          const invW = 1 / wSum;
+          x = sumX * invW;
+          y = sumY * invW;
+        }
+      } else if (stepCount > 0) {
+        applyResolvedChainInto(x, y, chainSteps, SCRATCH_PT);
+        x = SCRATCH_PT[0];
+        y = SCRATCH_PT[1];
+      }
+    } else if (stepCount > 0) {
+      for (let s = 0; s < stepCount; s++) {
+        const step = chainSteps[s];
+        const node = step.node;
+        const st = step.state;
+        if (st.type === 'rotation' && node.type === 'rotation') {
+          const ox = node.origin[0];
+          const oy = node.origin[1];
+          const lx = (x - ox) * st.scaleX;
+          const ly = (y - oy) * st.scaleY;
+          x = ox + (lx * st.cos - ly * st.sin) + st.tx;
+          y = oy + (lx * st.sin + ly * st.cos) + st.ty;
+        } else if (st.type === 'warp' && node.type === 'warp') {
+          const b = node.bounds;
+          const u = b.w !== 0 ? (x - b.x) / b.w : 0;
+          const vv = b.h !== 0 ? (y - b.y) / b.h : 0;
+          evalWarpDisplacementInto(u, vv, node.cols, node.rows, st.dx, st.dy, node.interp, SCRATCH_DISP);
+          x += SCRATCH_DISP[0];
+          y += SCRATCH_DISP[1];
+        }
       }
     }
 
     // 5. Explode offset
     outPositions[idx] = x + expX;
     outPositions[idx + 1] = y + expY;
+  }
+
+  if (skinCtx !== null && boneWeightTotals !== null) {
+    let totalW = 0;
+    let weightedOp = 0;
+    for (let b = 0; b < boneWeightTotals.length; b++) {
+      const tw = boneWeightTotals[b];
+      if (tw > 0) {
+        totalW += tw;
+        weightedOp += tw * skinCtx.boneOpacities[b];
+      }
+    }
+    const skinOpacity = totalW > 1e-9 ? weightedOp / totalW : 1;
+    chainOpacity = skinCtx.preSkinOpacity * skinOpacity;
   }
 
   return {
@@ -1073,13 +1271,156 @@ export function worldDeltaToDeformerLocalDelta(
 }
 
 /**
+ * Resolves normalized `(boneIndex, weight)` influences for a skinned ArtMesh point.
+ * Uses exact per-vertex weights when `vertexIndex` is provided, and falls back to
+ * uniform-weight detection or smooth bone-origin interpolation when omitted.
+ */
+function resolveSkinningInfluencesAtPoint(
+  meshNode: ArtMeshNode,
+  localBaseX: number,
+  localBaseY: number,
+  nodeMap: Map<string, DeformerNode>,
+  vertexIndex?: number
+): { boneIndices: number[]; boneWeights: number[] } {
+  const skinning = meshNode.skinning!;
+  const inf = skinning.influencesPerVertex;
+
+  const extractVertex = (vIdx: number): { boneIndices: number[]; boneWeights: number[] } => {
+    const base = vIdx * inf;
+    const bIds: number[] = [];
+    const bWts: number[] = [];
+    let wSum = 0;
+    for (let k = 0; k < inf; k++) {
+      const w = skinning.boneWeights[base + k];
+      if (!Number.isFinite(w) || w === 0) continue;
+      bIds.push(skinning.boneIndices[base + k]);
+      bWts.push(w);
+      wSum += w;
+    }
+    if (wSum > 1e-9) {
+      for (let k = 0; k < bWts.length; k++) bWts[k] /= wSum;
+    }
+    return { boneIndices: bIds, boneWeights: bWts };
+  };
+
+  if (
+    vertexIndex !== undefined &&
+    vertexIndex >= 0 &&
+    (vertexIndex + 1) * inf <= skinning.boneIndices.length &&
+    (vertexIndex + 1) * inf <= skinning.boneWeights.length
+  ) {
+    return extractVertex(vertexIndex);
+  }
+
+  // Check if all vertices share uniform weights (or only 1 vertex is defined)
+  const totalVerts = Math.floor(
+    Math.min(skinning.boneIndices.length, skinning.boneWeights.length) / inf
+  );
+  if (totalVerts >= 1) {
+    let uniform = true;
+    for (let v = 1; v < totalVerts; v++) {
+      const base = v * inf;
+      for (let k = 0; k < inf; k++) {
+        if (
+          skinning.boneIndices[base + k] !== skinning.boneIndices[k] ||
+          Math.abs(skinning.boneWeights[base + k] - skinning.boneWeights[k]) > 1e-6
+        ) {
+          uniform = false;
+          break;
+        }
+      }
+      if (!uniform) break;
+    }
+    if (uniform) {
+      return extractVertex(0);
+    }
+  }
+
+  // Spatially varying weights without vertexIndex: interpolate smoothly along RotationDeformer origins
+  const origins: { idx: number; x: number; y: number }[] = [];
+  for (let b = 0; b < skinning.boneIds.length; b++) {
+    const bn = nodeMap.get(skinning.boneIds[b]);
+    if (bn && bn.type === 'rotation') {
+      origins.push({ idx: b, x: bn.origin[0], y: bn.origin[1] });
+    }
+  }
+
+  if (origins.length >= 2) {
+    // Sort by vertical Y ascending (top-to-bottom in canvas space, e.g. chest -> waist -> pelvis)
+    origins.sort((a, b) => a.y - b.y);
+    const spanY = origins[origins.length - 1].y - origins[0].y;
+    if (spanY > 1e-3) {
+      // Match joint-anchored vertical segment blending for 3-bone spine chains
+      if (origins.length === 3) {
+        const chest = origins[0];
+        const waist = origins[1];
+        const pelvis = origins[2];
+        const chestTopY = chest.y - Math.max(24, (waist.y - chest.y) * 0.85);
+        if (localBaseY <= chestTopY) {
+          return { boneIndices: [chest.idx], boneWeights: [1] };
+        }
+        if (localBaseY < chest.y) {
+          const tRaw = (chest.y - localBaseY) / Math.max(1e-6, chest.y - chestTopY);
+          const t = tRaw * tRaw * (3 - 2 * tRaw);
+          return { boneIndices: [chest.idx, waist.idx], boneWeights: [t, 1 - t] };
+        }
+        if (localBaseY < waist.y) {
+          const tRaw = (waist.y - localBaseY) / Math.max(1e-6, waist.y - chest.y);
+          const t = tRaw * tRaw * (3 - 2 * tRaw);
+          return { boneIndices: [waist.idx, pelvis.idx], boneWeights: [t, 1 - t] };
+        }
+        return { boneIndices: [pelvis.idx], boneWeights: [1] };
+      }
+
+      if (localBaseY <= origins[0].y) {
+        return { boneIndices: [origins[0].idx], boneWeights: [1] };
+      }
+      const last = origins[origins.length - 1];
+      if (localBaseY >= last.y) {
+        return { boneIndices: [last.idx], boneWeights: [1] };
+      }
+      for (let i = 0; i < origins.length - 1; i++) {
+        const a = origins[i];
+        const b = origins[i + 1];
+        if (localBaseY <= b.y) {
+          const tRaw = (localBaseY - a.y) / Math.max(1e-6, b.y - a.y);
+          const t = tRaw * tRaw * (3 - 2 * tRaw);
+          return { boneIndices: [a.idx, b.idx], boneWeights: [1 - t, t] };
+        }
+      }
+    } else {
+      // Fallback: inverse-distance weights in 2D
+      const bIds: number[] = [];
+      const bWts: number[] = [];
+      let wSum = 0;
+      for (const o of origins) {
+        const d = Math.hypot(localBaseX - o.x, localBaseY - o.y);
+        if (d < 1e-6) return { boneIndices: [o.idx], boneWeights: [1] };
+        const w = 1 / d;
+        bIds.push(o.idx);
+        bWts.push(w);
+        wSum += w;
+      }
+      for (let k = 0; k < bWts.length; k++) bWts[k] /= wSum;
+      return { boneIndices: bIds, boneWeights: bWts };
+    }
+  }
+
+  if (totalVerts >= 1) {
+    return extractVertex(0);
+  }
+  return { boneIndices: [0], boneWeights: [1] };
+}
+
+/**
  * Converts a canvas world-space brush delta `(worldDx, worldDy)` applied near an ArtMesh vertex's
  * pre-deformer local coordinate `(localBaseX, localBaseY)` into the ArtMesh's local Keyform delta
  * `(localDx, localDy)`.
  *
  * Uses a 2x2 central-difference inverse Jacobian of `transformPointThroughChain` through
- * `meshNode.parentDeformerId`'s full ancestor chain, refined with Newton-Raphson iterations
- * so both affine and nonlinear warp ancestor chains invert accurately (< 1e-6 px).
+ * `meshNode.parentDeformerId`'s full ancestor chain (or the blended multi-bone LBS Jacobian
+ * when `meshNode.skinning` is present), refined with Newton-Raphson iterations so both affine
+ * and nonlinear warp ancestor chains invert accurately (< 1e-6 px).
  */
 export function worldDeltaToMeshLocalDelta(
   partId: string,
@@ -1088,22 +1429,127 @@ export function worldDeltaToMeshLocalDelta(
   worldDx: number,
   worldDy: number,
   tree: DeformerTree,
-  evalTree: EvaluatedDeformerTree
+  evalTree: EvaluatedDeformerTree,
+  vertexIndex?: number
 ): [number, number] {
   if (worldDx === 0 && worldDy === 0) return [0, 0];
 
   const meshNode = tree.artMeshes.find((m) => m.partId === partId);
-  if (!meshNode || meshNode.parentDeformerId === null) {
+  if (!meshNode) {
     return [worldDx, worldDy];
   }
 
-  const parentState = evalTree.states.get(meshNode.parentDeformerId);
+  const { states, nodeMap } = evalTree;
+
+  // Multi-bone LBS skinning inverse Jacobian
+  if (
+    meshNode.skinning &&
+    meshNode.skinning.boneIds.length > 0 &&
+    meshNode.skinning.influencesPerVertex > 0
+  ) {
+    const chainSteps = resolveArtMeshChain(meshNode.parentDeformerId, states, nodeMap);
+    const skinCtx = resolveSkinningContext(meshNode, chainSteps, states, nodeMap);
+    if (skinCtx !== null) {
+      const { boneIndices, boneWeights } = resolveSkinningInfluencesAtPoint(
+        meshNode,
+        localBaseX,
+        localBaseY,
+        nodeMap,
+        vertexIndex
+      );
+
+      const evalSkinnedForward = (lx: number, ly: number, out: Float64Array): void => {
+        let px = lx;
+        let py = ly;
+        if (skinCtx.preSkinSteps.length > 0) {
+          applyResolvedChainInto(px, py, skinCtx.preSkinSteps, SCRATCH_PT);
+          px = SCRATCH_PT[0];
+          py = SCRATCH_PT[1];
+        }
+        let sumX = 0;
+        let sumY = 0;
+        let wSum = 0;
+        for (let k = 0; k < boneIndices.length; k++) {
+          const w = boneWeights[k];
+          if (w === 0) continue;
+          const bChain = skinCtx.boneChains[boneIndices[k]];
+          if (bChain && bChain.length > 0) {
+            applyResolvedChainInto(px, py, bChain, SCRATCH_PT);
+            sumX += w * SCRATCH_PT[0];
+            sumY += w * SCRATCH_PT[1];
+          } else {
+            sumX += w * px;
+            sumY += w * py;
+          }
+          wSum += w;
+        }
+        if (wSum > 1e-9) {
+          out[0] = sumX / wSum;
+          out[1] = sumY / wSum;
+        } else {
+          out[0] = px;
+          out[1] = py;
+        }
+      };
+
+      evalSkinnedForward(localBaseX, localBaseY, SCRATCH_SKIN_CUR);
+      const targetX = SCRATCH_SKIN_CUR[0] + worldDx;
+      const targetY = SCRATCH_SKIN_CUR[1] + worldDy;
+
+      const eps = 1e-3;
+      const inv2Eps = 0.5 / eps;
+      const maxIter = 8;
+
+      let dlx = 0;
+      let dly = 0;
+
+      for (let iter = 0; iter < maxIter; iter++) {
+        const curX = localBaseX + dlx;
+        const curY = localBaseY + dly;
+        if (iter > 0) {
+          evalSkinnedForward(curX, curY, SCRATCH_SKIN_CUR);
+        }
+        const ex = targetX - SCRATCH_SKIN_CUR[0];
+        const ey = targetY - SCRATCH_SKIN_CUR[1];
+        if (Math.hypot(ex, ey) < 1e-8) {
+          break;
+        }
+
+        evalSkinnedForward(curX + eps, curY, SCRATCH_SKIN_XP);
+        evalSkinnedForward(curX - eps, curY, SCRATCH_SKIN_XM);
+        evalSkinnedForward(curX, curY + eps, SCRATCH_SKIN_YP);
+        evalSkinnedForward(curX, curY - eps, SCRATCH_SKIN_YM);
+
+        const j00 = (SCRATCH_SKIN_XP[0] - SCRATCH_SKIN_XM[0]) * inv2Eps;
+        const j10 = (SCRATCH_SKIN_XP[1] - SCRATCH_SKIN_XM[1]) * inv2Eps;
+        const j01 = (SCRATCH_SKIN_YP[0] - SCRATCH_SKIN_YM[0]) * inv2Eps;
+        const j11 = (SCRATCH_SKIN_YP[1] - SCRATCH_SKIN_YM[1]) * inv2Eps;
+
+        const det = j00 * j11 - j01 * j10;
+        if (Math.abs(det) < 1e-10) {
+          if (iter === 0) return [worldDx, worldDy];
+          break;
+        }
+
+        const invDet = 1 / det;
+        dlx += (j11 * ex - j01 * ey) * invDet;
+        dly += (-j10 * ex + j00 * ey) * invDet;
+      }
+
+      return [dlx, dly];
+    }
+  }
+
+  if (meshNode.parentDeformerId === null) {
+    return [worldDx, worldDy];
+  }
+
+  const parentState = states.get(meshNode.parentDeformerId);
   if (!parentState) {
     return [worldDx, worldDy];
   }
 
   const chain: string[] = [meshNode.parentDeformerId, ...parentState.parentChain];
-  const { states, nodeMap } = evalTree;
 
   const w0 = transformPointThroughChain(localBaseX, localBaseY, chain, states, nodeMap);
   const targetX = w0.x + worldDx;

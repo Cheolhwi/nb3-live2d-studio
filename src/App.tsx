@@ -17,15 +17,32 @@ import {
   type RotationKeyform,
   type StudioMode,
 } from './types/live2d';
+import type {
+  KimodoEngineState,
+  KimodoGenerateMetrics,
+  KimodoGenerateRequest,
+  KimodoGenerateResponse,
+  KimodoHealthResponse,
+  KimodoMotionPayload,
+  KimodoSavedMotionMeta,
+} from './types/kimodo';
 import { Live2DPhysicsEngine } from './engine/physics';
 import { BUILTIN_MOTIONS, DEFAULT_COMBO_IDS, Live2DMotionPlayer } from './engine/motionPlayer';
 import { parseMotion3Json } from './engine/motion3Parser';
+import { parseArkitJson, parseAudio2FaceCsv } from './engine/arkitRetargeter';
+import {
+  parseBvh,
+  parseKimodoJson,
+  retargetSkeletonToMotionClip,
+} from './engine/skeletonRetargeter';
+import { attachKimodoFacialTracks } from './engine/kimodoExpressionMapper';
 import { compileAutoDeformerTree } from './engine/autoRigCompiler';
 import { worldDeltaToMeshLocalDelta } from './engine/deformerEvaluator';
 import { Live2DWebGLRenderer } from './engine/webglRenderer';
 import { PartsStripView } from './components/PartsStripView';
 import { AutoDecomposeView } from './components/AutoDecomposeView';
 import { MotionPanel } from './components/MotionPanel';
+import { KimodoDraftRail, type KimodoDraftEntry } from './components/KimodoDraftRail';
 import { LayersPanel } from './components/LayersPanel';
 import { ModelSelector } from './components/ModelSelector';
 import { DeformerPanel, type SaveStatus } from './components/DeformerPanel';
@@ -36,7 +53,6 @@ import {
   type MeshBrushConfig,
 } from './components/Live2DStage';
 import { SwissSlider } from './components/SwissSlider';
-import { samplePaletteFromImage } from './utils/palette';
 import {
   addParamBindingToDeformer,
   applyArtMeshBrushStrokeInPlace,
@@ -69,6 +85,36 @@ interface ModelEntry {
   isBuiltIn?: boolean;
   zipUrl?: string;
 }
+
+const VALID_KIMODO_STATES: ReadonlySet<KimodoEngineState> = new Set([
+  'offline',
+  'booting',
+  'weights_missing',
+  'ready',
+  'generating',
+  'benchmark_mlx',
+  'error',
+]);
+
+const OFFLINE_KIMODO_HEALTH: KimodoHealthResponse = {
+  ok: false,
+  state: 'offline',
+  ready: false,
+  engineMode: 'offline',
+  modelId: null,
+  skeleton: 'somaskel30',
+  installCommand: 'npm run kimodo:install',
+  startCommand: 'npm run kimodo:server',
+  message: 'Kimodo 本地服务未启动',
+  device: null,
+  cache: null,
+  savedMotionCount: 0,
+};
+
+const KIMODO_RETARGET_OPTIONS = {
+  minForeshortenScale: 0.88,
+  smoothWindow: 3,
+} as const;
 
 const SAMPLE_MODELS: ModelEntry[] = [
   { id: 'default', name: 'Mint Kemono（示例）', rigUrl: './model/rig.json', partCount: 49, isDemo: true, isBuiltIn: true },
@@ -122,6 +168,12 @@ export default function App() {
   );
   const [customMotions, setCustomMotions] = useState<MotionClip[]>([]);
   const [draftQueue, setDraftQueue] = useState<string[]>([]);
+  const [kimodoHealth, setKimodoHealth] = useState<KimodoHealthResponse | null>(null);
+  const [kimodoGenerating, setKimodoGenerating] = useState<boolean>(false);
+  const kimodoGeneratingRef = useRef<boolean>(false);
+  const [kimodoMetrics, setKimodoMetrics] = useState<KimodoGenerateMetrics | null>(null);
+  const [kimodoDrafts, setKimodoDrafts] = useState<KimodoDraftEntry[]>([]);
+  const [kimodoDraftRailOpen, setKimodoDraftRailOpen] = useState<boolean>(false);
 
   const allMotions = useMemo(() => [...BUILTIN_MOTIONS, ...customMotions], [customMotions]);
 
@@ -171,14 +223,12 @@ export default function App() {
 
   // Solo inspection
   const [soloPartId, setSoloPartId] = useState<string | null>(null);
-  const [copiedHex, setCopiedHex] = useState<string | null>(null);
 
   // Brief splash hairline on initial load (cheolhwi.space signature)
   const [splashScale, setSplashScale] = useState(0.2);
   const [splashDone, setSplashDone] = useState(false);
 
   const [manifest, setManifest] = useState<RigManifest | null>(null);
-  const [palette, setPalette] = useState<string[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [mode, setMode] = useState<StudioMode>('cursor');
@@ -343,11 +393,6 @@ export default function App() {
         setSelectedKeyformIndex(0);
         setSelectedMeshBindingIndex(0);
         setSelectedMeshKeyformIndex(0);
-
-        const masterUrl = activeRigUrl.replace(/rig\.json$/, 'master_front.png');
-        samplePaletteFromImage(masterUrl, 5).then((swatches) => {
-          if (!cancelled && swatches.length > 0) setPalette(swatches);
-        });
 
         const initialStates: Record<string, { visible: boolean; opacity: number }> = {};
         for (const p of data.parts) {
@@ -545,7 +590,12 @@ export default function App() {
         setMotionState(nextMotionState);
       }
 
-      rendererRef.current?.render(solved, renderOptionsRef.current, t);
+      rendererRef.current?.render(
+        solved,
+        renderOptionsRef.current,
+        t,
+        motionResult.boneOverrides
+      );
       stageRef.current?.syncOverlay();
       rafId = requestAnimationFrame(tick);
     };
@@ -632,29 +682,418 @@ export default function App() {
     setDraftQueue([]);
   }, []);
 
-  const handleImportMotion3Files = useCallback(async (files: FileList) => {
-    const importedClips: MotionClip[] = [];
-    let lastErr: string | undefined;
-    for (const file of Array.from(files)) {
-      try {
-        const text = await file.text();
-        const json = JSON.parse(text);
-        const clip = parseMotion3Json(json, file.name);
-        motionPlayerRef.current.registerClip(clip);
-        importedClips.push(clip);
-      } catch (err) {
-        lastErr = err instanceof Error ? err.message : String(err);
-      }
+  const registerCustomClips = useCallback((clips: MotionClip[]) => {
+    if (clips.length === 0) return;
+    for (const clip of clips) {
+      motionPlayerRef.current.registerClip(clip);
     }
-    if (importedClips.length > 0) {
-      setCustomMotions((prev) => [...prev, ...importedClips]);
-      motionPlayerRef.current.play(importedClips[0].id, {
+    setCustomMotions((prev) => {
+      const next = [...prev];
+      for (const clip of clips) {
+        const idx = next.findIndex((c) => c.id === clip.id);
+        if (idx >= 0) next[idx] = clip;
+        else next.push(clip);
+      }
+      return next;
+    });
+  }, []);
+
+  const registerAndPlayCustomClips = useCallback(
+    (clips: MotionClip[]) => {
+      if (clips.length === 0) return;
+      registerCustomClips(clips);
+      pinnedManualParamsRef.current = {};
+      motionPlayerRef.current.play(clips[0].id, {
         loop: motionPlayerRef.current.getState().loop,
       });
       setMotionState(motionPlayerRef.current.getState());
+    },
+    [registerCustomClips]
+  );
+
+  const refreshKimodoHealth = useCallback(async () => {
+    try {
+      const res = await fetch('/api/kimodo/health', { cache: 'no-cache' });
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) {
+        setKimodoHealth(OFFLINE_KIMODO_HEALTH);
+        return;
+      }
+      const data = (await res.json()) as Partial<KimodoHealthResponse>;
+      if (data && typeof data.state === 'string' && VALID_KIMODO_STATES.has(data.state)) {
+        setKimodoHealth({ ...OFFLINE_KIMODO_HEALTH, ...data });
+      } else {
+        setKimodoHealth(OFFLINE_KIMODO_HEALTH);
+      }
+    } catch {
+      setKimodoHealth(OFFLINE_KIMODO_HEALTH);
     }
-    return { imported: importedClips.length, error: importedClips.length === 0 ? lastErr : undefined };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function initKimodo() {
+      await refreshKimodoHealth();
+      if (cancelled) return;
+
+      try {
+        const listRes = await fetch('/api/kimodo/motions', { cache: 'no-cache' });
+        const listCt = listRes.headers.get('content-type') || '';
+        if (!listRes.ok || !listCt.includes('application/json')) return;
+
+        const listData = (await listRes.json()) as
+          | KimodoSavedMotionMeta[]
+          | { motions?: KimodoSavedMotionMeta[] };
+        const items = Array.isArray(listData)
+          ? listData
+          : Array.isArray(listData?.motions)
+            ? listData.motions
+            : [];
+        if (cancelled || items.length === 0) return;
+
+        const promotedClips: MotionClip[] = [];
+        const draftEntries: KimodoDraftEntry[] = [];
+        for (const meta of items) {
+          if (cancelled || !meta?.id) continue;
+          try {
+            const motionRes = await fetch(
+              `/api/kimodo/motions/${encodeURIComponent(meta.id)}`,
+              { cache: 'no-cache' }
+            );
+            const motionCt = motionRes.headers.get('content-type') || '';
+            if (!motionRes.ok || !motionCt.includes('application/json')) continue;
+            const payload = (await motionRes.json()) as
+              | KimodoMotionPayload
+              | { motion?: KimodoMotionPayload };
+            const motionData =
+              payload && typeof payload === 'object' && 'motion' in payload && payload.motion
+                ? payload.motion
+                : payload;
+            const rawLabel = meta.name || meta.prompt || meta.id;
+            const cleanTitle = rawLabel.replace(/^Kimodo:\s*/i, '').trim() || rawLabel;
+            const motionPrompt =
+              motionData &&
+              typeof motionData === 'object' &&
+              'prompt' in motionData &&
+              typeof motionData.prompt === 'string'
+                ? motionData.prompt.trim()
+                : '';
+            const promptText = meta.prompt || motionPrompt || cleanTitle;
+            const seq = parseKimodoJson(motionData, cleanTitle);
+            const retargeted = attachKimodoFacialTracks(
+              retargetSkeletonToMotionClip(seq, manifestRef.current, KIMODO_RETARGET_OPTIONS),
+              promptText
+            );
+            const clip: MotionClip = {
+              ...retargeted,
+              id: meta.id.startsWith('kimodo_') ? meta.id : `kimodo_${meta.id}`,
+              name: cleanTitle,
+              nameZh: cleanTitle,
+            };
+            motionPlayerRef.current.registerClip(clip);
+            if (meta.promoted) {
+              promotedClips.push(clip);
+            } else {
+              draftEntries.push({
+                savedId: meta.id,
+                clip,
+                prompt: meta.prompt || cleanTitle,
+                createdAt: meta.createdAt || '',
+                frames: meta.frames || Math.round(clip.duration * 30),
+              });
+            }
+          } catch {
+            // Skip unreadable saved clip
+          }
+        }
+
+        if (!cancelled) {
+          if (promotedClips.length > 0) {
+            registerCustomClips(promotedClips);
+          }
+          if (draftEntries.length > 0) {
+            setKimodoDrafts(draftEntries);
+            setKimodoDraftRailOpen(true);
+          }
+        }
+      } catch {
+        // Server offline or Kimodo endpoints unavailable
+      }
+    }
+
+    void initKimodo();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshKimodoHealth, registerCustomClips]);
+
+  const handleGenerateKimodo = useCallback(
+    async (req: KimodoGenerateRequest) => {
+      if (kimodoGeneratingRef.current) {
+        return { ok: false, error: '正在生成动作，请稍候…' };
+      }
+      kimodoGeneratingRef.current = true;
+      setKimodoGenerating(true);
+      try {
+        const res = await fetch('/api/kimodo/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(req),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) {
+          throw new Error(`Kimodo 服务未返回 JSON (HTTP ${res.status})`);
+        }
+        const data = (await res.json()) as Partial<KimodoGenerateResponse> & { error?: string };
+        if (!res.ok || !data.ok || !data.motion) {
+          throw new Error(data.error || `Kimodo 生成失败 (HTTP ${res.status})`);
+        }
+
+        const rawLabel = data.saved?.name || req.prompt.trim() || 'Kimodo Motion';
+        const cleanTitle = rawLabel.replace(/^Kimodo:\s*/i, '').trim() || rawLabel;
+        const promptText =
+          req.prompt.trim() || data.saved?.prompt || data.motion.prompt || cleanTitle;
+        const seq = parseKimodoJson(data.motion, cleanTitle);
+        const retargeted = attachKimodoFacialTracks(
+          retargetSkeletonToMotionClip(seq, manifestRef.current, KIMODO_RETARGET_OPTIONS),
+          promptText
+        );
+        const savedId = data.saved?.id || `local_${Date.now()}`;
+        const clip: MotionClip = {
+          ...retargeted,
+          id: savedId.startsWith('kimodo_') ? savedId : `kimodo_${savedId}`,
+          name: cleanTitle,
+          nameZh: cleanTitle,
+        };
+
+        // Preview immediately on stage, but stage in the right-side draft rail until confirmed via +
+        motionPlayerRef.current.registerClip(clip);
+        pinnedManualParamsRef.current = {};
+        motionPlayerRef.current.play(clip.id, {
+          loop: motionPlayerRef.current.getState().loop,
+        });
+        setMotionState(motionPlayerRef.current.getState());
+        setKimodoDrafts((prev) => [
+          {
+            savedId,
+            clip,
+            prompt: req.prompt.trim(),
+            createdAt: data.saved?.createdAt || new Date().toISOString(),
+            frames: data.saved?.frames || data.metrics?.frames || Math.round(clip.duration * 30),
+          },
+          ...prev.filter((item) => item.savedId !== savedId),
+        ]);
+        setKimodoDraftRailOpen(true);
+
+        if (data.metrics) {
+          setKimodoMetrics(data.metrics);
+        }
+        void refreshKimodoHealth();
+        return { ok: true, label: clip.nameZh, metrics: data.metrics };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      } finally {
+        kimodoGeneratingRef.current = false;
+        setKimodoGenerating(false);
+      }
+    },
+    [refreshKimodoHealth]
+  );
+
+  const handlePromoteKimodoDraft = useCallback(
+    async (savedId: string) => {
+      const target = kimodoDrafts.find((d) => d.savedId === savedId);
+      if (!target) return;
+      try {
+        await fetch(`/api/kimodo/motions/${encodeURIComponent(savedId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ promoted: true, name: target.clip.nameZh }),
+        });
+      } catch {
+        // Still promote in local session if backend temporarily unavailable
+      }
+      registerCustomClips([target.clip]);
+      setKimodoDrafts((prev) => prev.filter((d) => d.savedId !== savedId));
+    },
+    [kimodoDrafts, registerCustomClips]
+  );
+
+  const handleDeleteKimodoDraft = useCallback(
+    async (savedId: string) => {
+      const target = kimodoDrafts.find((d) => d.savedId === savedId);
+      if (target && motionPlayerRef.current.getState().activeClipId === target.clip.id) {
+        motionPlayerRef.current.stop();
+        setMotionState(motionPlayerRef.current.getState());
+      }
+      setKimodoDrafts((prev) => prev.filter((d) => d.savedId !== savedId));
+      try {
+        await fetch(`/api/kimodo/motions/${encodeURIComponent(savedId)}`, { method: 'DELETE' });
+        void refreshKimodoHealth();
+      } catch {
+        // Ignore network failure on cleanup
+      }
+    },
+    [kimodoDrafts, refreshKimodoHealth]
+  );
+
+  const handleClearKimodoDrafts = useCallback(async () => {
+    const toDelete = [...kimodoDrafts];
+    const activeId = motionPlayerRef.current.getState().activeClipId;
+    if (activeId && toDelete.some((d) => d.clip.id === activeId)) {
+      motionPlayerRef.current.stop();
+      setMotionState(motionPlayerRef.current.getState());
+    }
+    setKimodoDrafts([]);
+    await Promise.allSettled(
+      toDelete.map((d) =>
+        fetch(`/api/kimodo/motions/${encodeURIComponent(d.savedId)}`, { method: 'DELETE' })
+      )
+    );
+    void refreshKimodoHealth();
+  }, [kimodoDrafts, refreshKimodoHealth]);
+
+  const handleRemoveCustomMotion = useCallback(
+    (clipId: string) => {
+      if (motionPlayerRef.current.getState().activeClipId === clipId) {
+        motionPlayerRef.current.stop();
+        setMotionState(motionPlayerRef.current.getState());
+      }
+      setCustomMotions((prev) => prev.filter((c) => c.id !== clipId));
+      setDraftQueue((prev) => prev.filter((id) => id !== clipId));
+      const savedId = clipId.startsWith('kimodo_') ? clipId.slice('kimodo_'.length) : clipId;
+      void fetch(`/api/kimodo/motions/${encodeURIComponent(savedId)}`, { method: 'DELETE' })
+        .then(() => refreshKimodoHealth())
+        .catch(() => undefined);
+    },
+    [refreshKimodoHealth]
+  );
+
+  const handleImportMotionFiles = useCallback(
+    async (files: FileList) => {
+      const importedClips: MotionClip[] = [];
+      let lastErr: string | undefined;
+
+      for (const file of Array.from(files)) {
+        try {
+          const text = await file.text();
+          const lowerName = file.name.toLowerCase();
+          const baseName =
+            file.name
+              .replace(/\.motion3\.json$/i, '')
+              .replace(/\.(json|bvh|csv)$/i, '')
+              .trim() || 'Imported Motion';
+
+          let clip: MotionClip;
+
+          if (lowerName.endsWith('.bvh')) {
+            const seq = parseBvh(text, baseName);
+            clip = retargetSkeletonToMotionClip(seq, manifestRef.current);
+          } else if (lowerName.endsWith('.csv')) {
+            clip = parseAudio2FaceCsv(text, file.name);
+          } else {
+            const parsed = JSON.parse(text) as unknown;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new Error(`无法识别的 JSON 动作格式: ${file.name}`);
+            }
+            const obj = parsed as Record<string, unknown>;
+            const isCubism = 'Meta' in obj || 'Curves' in obj;
+            const hasExplicitKimodo =
+              'posed_joints' in obj ||
+              'joints' in obj ||
+              'positions' in obj ||
+              'joint_positions' in obj;
+            const hasFramesArray = Array.isArray(obj.frames) && obj.frames.length > 0;
+            const framesAreNestedNumbers =
+              hasFramesArray && Array.isArray((obj.frames as unknown[])[0]);
+            const isArkit =
+              'blendshapes' in obj ||
+              'blendShapes' in obj ||
+              'weightMat' in obj ||
+              'facemask' in obj ||
+              'faceMask' in obj ||
+              'facsNames' in obj ||
+              (hasFramesArray && !framesAreNestedNumbers);
+
+            if (isCubism) {
+              clip = parseMotion3Json(obj, file.name);
+            } else if (hasExplicitKimodo || framesAreNestedNumbers) {
+              const seq = parseKimodoJson(obj, baseName);
+              const promptText =
+                typeof obj.prompt === 'string' && obj.prompt.trim()
+                  ? obj.prompt.trim()
+                  : typeof obj.name === 'string' && obj.name.trim()
+                    ? obj.name.trim()
+                    : baseName;
+              const retargeted = retargetSkeletonToMotionClip(
+                seq,
+                manifestRef.current,
+                KIMODO_RETARGET_OPTIONS
+              );
+              clip = attachKimodoFacialTracks(retargeted, promptText);
+            } else if (isArkit) {
+              clip = parseArkitJson(obj, baseName);
+            } else {
+              throw new Error(
+                `未识别的 JSON 动作文件（支持 .motion3.json / Kimodo JSON / Audio2Face ARKit-52 JSON）: ${file.name}`
+              );
+            }
+          }
+
+          importedClips.push(clip);
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      if (importedClips.length > 0) {
+        registerAndPlayCustomClips(importedClips);
+      }
+
+      const firstFmt = importedClips[0]?.sourceFormat?.toUpperCase();
+      return {
+        imported: importedClips.length,
+        label: firstFmt,
+        error: importedClips.length === 0 ? lastErr : undefined,
+      };
+    },
+    [registerAndPlayCustomClips]
+  );
+
+  const handleLoadAiSample = useCallback(
+    async (kind: 'bvh' | 'arkit') => {
+      try {
+        if (kind === 'bvh') {
+          const res = await fetch('./samples/kimodo_upper_wave.bvh', { cache: 'no-cache' });
+          if (!res.ok) throw new Error(`加载 BVH 示例失败 (HTTP ${res.status})`);
+          const text = await res.text();
+          if (text.trimStart().startsWith('<')) {
+            throw new Error('未找到 BVH 示例文件 (./samples/kimodo_upper_wave.bvh)');
+          }
+          const seq = parseBvh(text, 'BVH 挥手示例');
+          const clip = retargetSkeletonToMotionClip(seq, manifestRef.current);
+          registerAndPlayCustomClips([clip]);
+          return { ok: true, label: clip.nameZh };
+        }
+
+        const res = await fetch('./samples/audio2face_arkit52_greeting.csv', {
+          cache: 'no-cache',
+        });
+        if (!res.ok) throw new Error(`加载 ARKit 示例失败 (HTTP ${res.status})`);
+        const text = await res.text();
+        if (text.trimStart().startsWith('<')) {
+          throw new Error('未找到 ARKit 示例文件 (./samples/audio2face_arkit52_greeting.csv)');
+        }
+        const clip = parseAudio2FaceCsv(text, 'ARKit 问候示例');
+        registerAndPlayCustomClips([clip]);
+        return { ok: true, label: clip.nameZh };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [registerAndPlayCustomClips]
+  );
 
   const handleReset = useCallback(() => {
     const def = createDefaultParams();
@@ -1504,12 +1943,6 @@ export default function App() {
     a.click();
   }, []);
 
-  const copySwatch = (hex: string) => {
-    navigator.clipboard?.writeText(`#${hex}`).catch(() => {});
-    setCopiedHex(hex);
-    setTimeout(() => setCopiedHex((prev) => (prev === hex ? null : prev)), 1200);
-  };
-
   const activeModel = useMemo(
     () => models.find((m) => m.rigUrl === activeRigUrl) ?? models[0],
     [models, activeRigUrl]
@@ -1554,9 +1987,11 @@ export default function App() {
   const activeMotionObj = useMemo(
     () =>
       motionState.activeClipId
-        ? allMotions.find((m) => m.id === motionState.activeClipId) ?? null
+        ? allMotions.find((m) => m.id === motionState.activeClipId) ??
+          kimodoDrafts.find((d) => d.clip.id === motionState.activeClipId)?.clip ??
+          null
         : null,
-    [motionState.activeClipId, allMotions]
+    [motionState.activeClipId, allMotions, kimodoDrafts]
   );
 
   const bgClass = useMemo(() => {
@@ -1707,33 +2142,6 @@ export default function App() {
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-6">
-              {/* Sampled 5-Swatch Palette (click to copy hex!) */}
-              {palette.length > 0 && (
-                <div>
-                  <div className="flex items-baseline justify-between mb-2.5 text-[11px]">
-                    <span className="text-[var(--grey)]">角色采样色板</span>
-                    <span className="text-[var(--muted)]">
-                      {copiedHex ? `已复制 #${copiedHex}` : '点击复制色值'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-5 gap-2">
-                    {palette.map((hex) => (
-                      <button
-                        key={hex}
-                        onClick={() => copySwatch(hex)}
-                        className="flex flex-col items-start gap-1.5 cursor-pointer group"
-                        title={`点击复制 #${hex}`}
-                      >
-                        <div className="swatch-box group-hover:scale-105 transition-transform" style={{ backgroundColor: `#${hex}` }} />
-                        <span className="num text-[10px] text-[var(--grey)] group-hover:text-[var(--ink)]">
-                          {hex}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
               {/* Expressions Grid */}
               <div>
                 <div className="flex items-baseline justify-between mb-2.5 text-[11px]">
@@ -1760,7 +2168,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Built-in & Imported Cubism Motions + Sequence Queue */}
+              {/* Built-in & Imported Cubism / AI Motions + Sequence Queue */}
               <MotionPanel
                 motions={allMotions}
                 playback={motionState}
@@ -1773,7 +2181,17 @@ export default function App() {
                 onAddToQueue={handleAddToQueue}
                 onRemoveFromQueue={handleRemoveFromQueue}
                 onClearQueue={handleClearQueue}
-                onImportMotion3Files={handleImportMotion3Files}
+                onImportMotionFiles={handleImportMotionFiles}
+                onLoadAiSample={handleLoadAiSample}
+                kimodoHealth={kimodoHealth}
+                kimodoGenerating={kimodoGenerating}
+                kimodoMetrics={kimodoMetrics}
+                kimodoDraftCount={kimodoDrafts.length}
+                kimodoDraftRailOpen={kimodoDraftRailOpen}
+                onToggleKimodoDraftRail={() => setKimodoDraftRailOpen((v) => !v)}
+                onRemoveCustomMotion={handleRemoveCustomMotion}
+                onRefreshKimodoHealth={refreshKimodoHealth}
+                onGenerateKimodo={handleGenerateKimodo}
               />
 
               {/* AIUEO Mouth */}
@@ -1836,6 +2254,20 @@ export default function App() {
               </div>
             </div>
           </aside>
+        )}
+
+        {/* KIMODO STAGING RAIL (Directly to the right of the left panel / Kimodo generator) */}
+        {view === 'stage' && leftPanelOpen && kimodoDraftRailOpen && (
+          <KimodoDraftRail
+            drafts={kimodoDrafts}
+            playback={motionState}
+            generating={kimodoGenerating}
+            onPreview={handlePlayMotion}
+            onPromote={handlePromoteKimodoDraft}
+            onDelete={handleDeleteKimodoDraft}
+            onClearAll={handleClearKimodoDrafts}
+            onClose={() => setKimodoDraftRailOpen(false)}
+          />
         )}
 
         {/* CENTER WORKSPACE (Flex-1 — Guaranteed zero overlap with left/right sidebars!) */}

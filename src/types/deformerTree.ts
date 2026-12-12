@@ -112,12 +112,38 @@ export interface MeshParamBinding {
   interp?: 'bilinear' | 'cubicBezier';
 }
 
+export interface BoneOverride {
+  tx?: number;
+  ty?: number;
+  angleDeg?: number;
+  scaleX?: number;
+  scaleY?: number;
+  opacity?: number;
+  /** Default 'add' composes on top of keyform pose; 'override' replaces defined TRS/opacity fields */
+  mode?: 'add' | 'override';
+}
+
+export type BoneOverrideMap = Record<string, BoneOverride>;
+
+export interface ArtMeshSkinning {
+  /** IDs of RotationDeformers acting as skinning bones */
+  boneIds: string[];
+  /** Number of bone influences per vertex (e.g. 2 or 4) */
+  influencesPerVertex: number;
+  /** Flat array of length vertCount * influencesPerVertex (index into boneIds) */
+  boneIndices: number[];
+  /** Flat array of length vertCount * influencesPerVertex (normalized sum = 1 per vertex) */
+  boneWeights: number[];
+}
+
 export interface ArtMeshNode {
   partId: string;
   parentDeformerId: string | null;
   baseDrawOrder: number;
   /** Optional local transform pivot in canvas px (defaults to part.pivot * canvas) */
   pivot?: [number, number];
+  /** Optional multi-bone Linear Blend Skinning (LBS) weights referencing RotationDeformers */
+  skinning?: ArtMeshSkinning;
   bindings: MeshParamBinding[];
 }
 
