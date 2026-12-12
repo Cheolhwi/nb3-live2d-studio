@@ -79,6 +79,11 @@ export interface RetargetOptions {
   minForeshortenScale?: number;
   /** Optional zero-phase moving-average smoothing window in frames (default 0 = exact) */
   smoothWindow?: number;
+  /**
+   * Enable frame-0 arm rest calibration, 3D-guided elbow flexion, and rig-safe soft limits
+   * (default true for `kimodo`, false for `bvh`).
+   */
+  rigSafeLimits?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +291,36 @@ function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const span = edge1 - edge0;
+  if (Math.abs(span) < 1e-8) return x >= edge1 ? 1 : 0;
+  const t = clamp((x - edge0) / span, 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * C1-smooth signed soft clamp into `(minVal, maxVal)` (`minVal < 0 < maxVal`).
+ * Stays exact 1:1 linear inside the knee region and compresses smoothly via `tanh` near limits.
+ */
+function softClampSigned(
+  value: number,
+  minVal: number,
+  maxVal: number,
+  kneeRatio = 0.65
+): number {
+  if (!Number.isFinite(value)) return 0;
+  if (value >= 0) {
+    const limit = Math.max(1e-4, maxVal);
+    const knee = limit * kneeRatio;
+    const margin = Math.max(1e-4, limit - knee);
+    return value <= knee ? value : knee + margin * Math.tanh((value - knee) / margin);
+  }
+  const limit = Math.max(1e-4, -minVal);
+  const knee = limit * kneeRatio;
+  const margin = Math.max(1e-4, limit - knee);
+  return -value <= knee ? value : -(knee + margin * Math.tanh((-value - knee) / margin));
+}
+
 function finiteOr(v: number, fallback = 0): number {
   return Number.isFinite(v) ? v : fallback;
 }
@@ -396,6 +431,36 @@ function mat3MulTransposeA(
   out[oOff + 6] = a20 * b00 + a21 * b10 + a22 * b20;
   out[oOff + 7] = a20 * b01 + a21 * b11 + a22 * b21;
   out[oOff + 8] = a20 * b02 + a21 * b12 + a22 * b22;
+}
+
+/** 3x3 row-major matrix multiplication: out = A * B^T */
+function mat3MulTransposeB(
+  a: ArrayLike<number>,
+  aOff: number,
+  b: ArrayLike<number>,
+  bOff: number,
+  out: Float32Array,
+  oOff: number
+): void {
+  const a00 = a[aOff], a01 = a[aOff + 1], a02 = a[aOff + 2];
+  const a10 = a[aOff + 3], a11 = a[aOff + 4], a12 = a[aOff + 5];
+  const a20 = a[aOff + 6], a21 = a[aOff + 7], a22 = a[aOff + 8];
+
+  const b00 = b[bOff], b01 = b[bOff + 1], b02 = b[bOff + 2];
+  const b10 = b[bOff + 3], b11 = b[bOff + 4], b12 = b[bOff + 5];
+  const b20 = b[bOff + 6], b21 = b[bOff + 7], b22 = b[bOff + 8];
+
+  out[oOff]     = a00 * b00 + a01 * b01 + a02 * b02;
+  out[oOff + 1] = a00 * b10 + a01 * b11 + a02 * b12;
+  out[oOff + 2] = a00 * b20 + a01 * b21 + a02 * b22;
+
+  out[oOff + 3] = a10 * b00 + a11 * b01 + a12 * b02;
+  out[oOff + 4] = a10 * b10 + a11 * b11 + a12 * b12;
+  out[oOff + 5] = a10 * b20 + a11 * b21 + a12 * b22;
+
+  out[oOff + 6] = a20 * b00 + a21 * b01 + a22 * b02;
+  out[oOff + 7] = a20 * b10 + a21 * b11 + a22 * b12;
+  out[oOff + 8] = a20 * b20 + a21 * b21 + a22 * b22;
 }
 
 function mat3SetIdentity(out: Float32Array, off: number): void {
@@ -1554,6 +1619,139 @@ function mapForearmDeltaToBendParam(forearmLocalDeg: number, sideSign: 1 | -1): 
   return clamp(signed / ARM_BEND_NEG_MAX_DEG, -1, 0);
 }
 
+interface RigArmAngleLimits {
+  upperNegLimit: number;
+  upperPosLimit: number;
+  forearmNegLimit: number;
+  forearmPosLimit: number;
+}
+
+function readSingleParamAngleRange(
+  manifest: RigManifest | null | undefined,
+  deformerId: string,
+  paramId: ParamId,
+  sideSign: 1 | -1
+): { negMax: number; posMax: number } | null {
+  const def = manifest?.deformerTree?.deformers?.find(
+    (d) => d.id === deformerId && d.type === 'rotation'
+  );
+  if (!def || def.type !== 'rotation') return null;
+  const binding = def.bindings.find(
+    (b) => b.paramIds.length === 1 && b.paramIds[0] === paramId
+  );
+  if (!binding || binding.keyforms.length === 0) return null;
+  let minSigned = 0;
+  let maxSigned = 0;
+  for (const kf of binding.keyforms) {
+    if (!Number.isFinite(kf.angleDeg)) continue;
+    const signed = kf.angleDeg * sideSign;
+    if (signed < minSigned) minSigned = signed;
+    if (signed > maxSigned) maxSigned = signed;
+  }
+  if (maxSigned <= 1e-3 && minSigned >= -1e-3) return null;
+  return { negMax: Math.max(0, -minSigned), posMax: Math.max(0, maxSigned) };
+}
+
+function getRigArmAngleLimits(
+  manifest: RigManifest | null | undefined,
+  side: 'R' | 'L'
+): RigArmAngleLimits {
+  const sideSign: 1 | -1 = side === 'R' ? 1 : -1;
+  const upperRange = readSingleParamAngleRange(
+    manifest,
+    `D_arm${side}_upper`,
+    side === 'R' ? 'ParamArmR' : 'ParamArmL',
+    sideSign
+  );
+  const forearmRange = readSingleParamAngleRange(
+    manifest,
+    `D_arm${side}_forearm`,
+    side === 'R' ? 'ParamArmRBend' : 'ParamArmLBend',
+    sideSign
+  );
+  const upperNegBase = upperRange ? upperRange.negMax : ARM_LIFT_NEG_MAX_DEG;
+  const upperPosBase = upperRange ? upperRange.posMax : ARM_LIFT_POS_MAX_DEG;
+  const forearmNegBase = forearmRange ? forearmRange.negMax : ARM_BEND_NEG_MAX_DEG;
+  const forearmPosBase = forearmRange ? forearmRange.posMax : ARM_BEND_POS_MAX_DEG;
+  return {
+    upperNegLimit: Math.min(26.0, upperNegBase),
+    upperPosLimit: Math.min(68.0, upperPosBase + 3.5),
+    forearmNegLimit: Math.min(18.0, forearmNegBase),
+    forearmPosLimit: Math.min(114.0, forearmPosBase + 0.55),
+  };
+}
+
+interface ArmRestCalibration {
+  isRelaxedRest: boolean;
+  refUpperDeg: number;
+  rigSignedRel2d: number;
+  srcRestSignedRel2d: number;
+  restBend3dDeg: number;
+  restElev3dDeg: number;
+}
+
+function calibrateArmRestPose(
+  frame0Pos: Float32Array,
+  basis0: Basis3,
+  sideSign: 1 | -1,
+  shIdx: number,
+  elIdx: number,
+  wrIdx: number,
+  rigUpperDeg: number,
+  rigForearmDeg: number
+): ArmRestCalibration {
+  const rigSignedRel2d = wrapAngleDeg(rigForearmDeg - rigUpperDeg) * sideSign;
+  const sh0 = readPos(frame0Pos, shIdx);
+  const el0 = readPos(frame0Pos, elIdx);
+  const wr0 = readPos(frame0Pos, wrIdx);
+  const u0 = vecSub(el0, sh0);
+  const f0 = vecSub(wr0, el0);
+  const uLen0 = vecLen(u0);
+  const fLen0 = vecLen(f0);
+
+  if (uLen0 > 1e-6 && fLen0 > 1e-6) {
+    const uDx0 = vecDot(u0, basis0.x);
+    const uDy0 = -vecDot(u0, basis0.y);
+    const fDx0 = vecDot(f0, basis0.x);
+    const fDy0 = -vecDot(f0, basis0.y);
+    const uProj0 = Math.hypot(uDx0, uDy0);
+    const fProj0 = Math.hypot(fDx0, fDy0);
+    const u0Norm = vecNorm(u0, [0, -1, 0]);
+    const f0Norm = vecNorm(f0, [0, -1, 0]);
+    const bend0Deg = Math.acos(clamp(vecDot(u0Norm, f0Norm), -1, 1)) * RAD_TO_DEG;
+    const elev0Deg = Math.asin(clamp(vecDot(u0, basis0.y) / uLen0, -1, 1)) * RAD_TO_DEG;
+
+    const isRelaxedRest =
+      uDy0 > 0 &&
+      fDy0 > 0 &&
+      uProj0 > uLen0 * 0.25 &&
+      fProj0 > fLen0 * 0.25 &&
+      bend0Deg < 45;
+
+    if (isRelaxedRest) {
+      const restSrcUpperDeg = Math.atan2(uDy0, uDx0) * RAD_TO_DEG;
+      const restSrcForearmDeg = Math.atan2(fDy0, fDx0) * RAD_TO_DEG;
+      return {
+        isRelaxedRest: true,
+        refUpperDeg: restSrcUpperDeg,
+        rigSignedRel2d,
+        srcRestSignedRel2d: wrapAngleDeg(restSrcForearmDeg - restSrcUpperDeg) * sideSign,
+        restBend3dDeg: bend0Deg,
+        restElev3dDeg: elev0Deg,
+      };
+    }
+  }
+
+  return {
+    isRelaxedRest: false,
+    refUpperDeg: rigUpperDeg,
+    rigSignedRel2d,
+    srcRestSignedRel2d: rigSignedRel2d,
+    restBend3dDeg: 0,
+    restElev3dDeg: -70,
+  };
+}
+
 interface ArmChannelBuffers {
   upperAngleDeg: number[];
   upperScale: number[];
@@ -1587,15 +1785,13 @@ export function retargetSkeletonToMotionClip(
   const simplify = options?.simplify ?? true;
   const minForeshorten = clamp(options?.minForeshortenScale ?? 0.62, 0.35, 1.0);
   const smoothWindow = Math.max(0, Math.trunc(options?.smoothWindow ?? 0));
+  const rigSafeLimits = options?.rigSafeLimits ?? seq.sourceFormat === 'kimodo';
 
   const joints = resolveCanonicalUpperJoints(seq.jointNames);
 
-  // Subject facing basis on frame 0 (and bind-pose basis when restWorldPos is available)
+  // Subject facing basis on frame 0
   const frame0Pos = seq.framesWorldPos[0];
   const basis0 = computeBasisFromPosBuffer(frame0Pos, joints);
-  const bindBasis = seq.restWorldPos
-    ? computeBasisFromPosBuffer(seq.restWorldPos, joints)
-    : basis0;
 
   const pelvis0: Vec3 = joints.pelvis >= 0 ? readPos(frame0Pos, joints.pelvis) : [0, 0, 0];
   const upperTorsoIdx =
@@ -1661,6 +1857,35 @@ export function retargetSkeletonToMotionClip(
   // Rest 2D arm axis angles from manifest (or A-pose defaults)
   const restArmR = getRestArmAnglesDeg(manifest, 'R');
   const restArmL = getRestArmAnglesDeg(manifest, 'L');
+  const armLimitsR = getRigArmAngleLimits(manifest, 'R');
+  const armLimitsL = getRigArmAngleLimits(manifest, 'L');
+
+  // Frame-0 head/chest rotation zeroing in subject basis:
+  // M_subj(f) = (basis0^T * R_chest(0)) * (R_chest(f)^T * R_head(f)) * (basis0^T * R_head(0))^T
+  // Equals I at frame 0 (eliminating static SOMA-30 bone-axis offsets with zero cross-axis roll leak)
+  // and reduces identically to R_chest(f)^T * R_head(f) when frame-0 rotations are identity.
+  const headRotIdx = joints.head >= 0 ? joints.head : joints.neck;
+  const torsoRotIdx =
+    joints.chest >= 0 ? joints.chest : joints.spine >= 0 ? joints.spine : joints.pelvis;
+  const hasSeparateTorsoRot = torsoRotIdx >= 0 && torsoRotIdx !== headRotIdx;
+  const frame0Rot = seq.framesWorldRot?.[0];
+  let headChest0InSubj: Float32Array | null = null;
+  let headRot0InSubj: Float32Array | null = null;
+  if (frame0Rot && headRotIdx >= 0) {
+    headChest0InSubj = new Float32Array(9);
+    headRot0InSubj = new Float32Array(9);
+    mat3MulTransposeA(basis0.mat, 0, frame0Rot, headRotIdx * 9, headRot0InSubj, 0);
+    if (hasSeparateTorsoRot) {
+      mat3MulTransposeA(basis0.mat, 0, frame0Rot, torsoRotIdx * 9, headChest0InSubj, 0);
+    } else {
+      const m = basis0.mat;
+      headChest0InSubj.set([
+        m[0], m[3], m[6],
+        m[1], m[4], m[7],
+        m[2], m[5], m[8],
+      ]);
+    }
+  }
 
   // Per-frame signal buffers
   const rawTimes = new Array<number>(frameCount);
@@ -1700,6 +1925,33 @@ export function retargetSkeletonToMotionClip(
 
   const armR = makeArmBuf(hasRightArm && joints.rightHandTip >= 0);
   const armL = makeArmBuf(hasLeftArm && joints.leftHandTip >= 0);
+
+  const armCalR =
+    rigSafeLimits && hasRightArm
+      ? calibrateArmRestPose(
+          frame0Pos,
+          basis0,
+          1,
+          joints.rightShoulder,
+          joints.rightElbow,
+          joints.rightWrist,
+          restArmR.upperDeg,
+          restArmR.forearmDeg
+        )
+      : null;
+  const armCalL =
+    rigSafeLimits && hasLeftArm
+      ? calibrateArmRestPose(
+          frame0Pos,
+          basis0,
+          -1,
+          joints.leftShoulder,
+          joints.leftElbow,
+          joints.leftWrist,
+          restArmL.upperDeg,
+          restArmL.forearmDeg
+        )
+      : null;
 
   // Scratch 3x3 matrices for rotation extraction
   const tmpRelRot = new Float32Array(9);
@@ -1793,20 +2045,16 @@ export function retargetSkeletonToMotionClip(
     let headAngleY = 0;
     let headAngleZ = 0;
 
-    const headRotIdx = joints.head >= 0 ? joints.head : joints.neck;
-    const torsoRotIdx =
-      joints.chest >= 0 ? joints.chest : joints.spine >= 0 ? joints.spine : joints.pelvis;
-
-    if (rotBuf && headRotIdx >= 0) {
-      // Exact 3D rotation relative to chest in bind subject basis:
-      // M_rel = bindBasis^T * (R_chest^T * R_head) * bindBasis
-      if (torsoRotIdx >= 0 && torsoRotIdx !== headRotIdx) {
+    if (rotBuf && headRotIdx >= 0 && headChest0InSubj && headRot0InSubj) {
+      // Exact frame-0-zeroed relative rotation in subject basis:
+      // M_subj(f) = (basis0^T * R_chest(0)) * (R_chest(f)^T * R_head(f)) * (basis0^T * R_head(0))^T
+      if (hasSeparateTorsoRot) {
         mat3MulTransposeA(rotBuf, torsoRotIdx * 9, rotBuf, headRotIdx * 9, tmpRelRot, 0);
       } else {
         tmpRelRot.set(rotBuf.subarray(headRotIdx * 9, headRotIdx * 9 + 9));
       }
-      mat3MulTransposeA(bindBasis.mat, 0, tmpRelRot, 0, tmpSubjRot, 0);
-      mat3Mul(tmpSubjRot, 0, bindBasis.mat, 0, tmpFinalRot, 0);
+      mat3Mul(headChest0InSubj, 0, tmpRelRot, 0, tmpSubjRot, 0);
+      mat3MulTransposeB(tmpSubjRot, 0, headRot0InSubj, 0, tmpFinalRot, 0);
 
       const extracted = extractHeadAnglesFromSubjectMatrix(tmpFinalRot);
       // Note: D_neck/D_head_rot inherit chestWorldRollDeg from D_spine_chest, so relative
@@ -1888,7 +2136,9 @@ export function retargetSkeletonToMotionClip(
       restForearmDeg: number,
       prevUpper: number,
       prevForearm: number,
-      buf: ArmChannelBuffers
+      buf: ArmChannelBuffers,
+      limits: RigArmAngleLimits,
+      cal: ArmRestCalibration | null
     ): { upper: number; forearm: number } => {
       const sh = readPos(posBuf, shIdx);
       const el = readPos(posBuf, elIdx);
@@ -1900,40 +2150,127 @@ export function retargetSkeletonToMotionClip(
       const uDx = vecDot(u3, basis0.x);
       const uDy = -vecDot(u3, basis0.y);
       const uProj2D = Math.hypot(uDx, uDy);
+      const uProjRatio = uLen3D > 1e-6 ? uProj2D / uLen3D : 1.0;
       const uScale =
-        uLen3D > 1e-6 ? clamp(uProj2D / uLen3D, minForeshorten, 1.0) : 1.0;
-
-      let upperLocalDeg: number;
-      if (uLen3D > 1e-6 && uProj2D > uLen3D * 0.08) {
-        const targetUpperWorldDeg = Math.atan2(uDy, uDx) * RAD_TO_DEG;
-        const rawUpperDelta = targetUpperWorldDeg - restUpperDeg - chestWorldRollDeg;
-        upperLocalDeg = unwrapAngleNear(prevUpper, rawUpperDelta);
-        upperLocalDeg = clamp(upperLocalDeg, -175, 175);
-      } else {
-        // Pointing nearly straight toward/away from camera: hold previous angle smoothly
-        upperLocalDeg = f === 0 ? 0 : prevUpper;
-      }
+        uLen3D > 1e-6 ? clamp(uProjRatio, minForeshorten, 1.0) : 1.0;
 
       const f3 = vecSub(wr, el);
       const fLen3D = vecLen(f3);
       const fDx = vecDot(f3, basis0.x);
       const fDy = -vecDot(f3, basis0.y);
       const fProj2D = Math.hypot(fDx, fDy);
+      const fProjRatio = fLen3D > 1e-6 ? fProj2D / fLen3D : 1.0;
       const fWorldScale =
-        fLen3D > 1e-6 ? clamp(fProj2D / fLen3D, minForeshorten, 1.0) : 1.0;
+        fLen3D > 1e-6 ? clamp(fProjRatio, minForeshorten, 1.0) : 1.0;
 
-      // Forearm is a child of upper arm -> its inherited orientation is
-      // `restForearmDeg + chestWorldRollDeg + upperLocalDeg`.
-      // Computing exact residual delta guarantees ZERO double-rotation!
+      let upperLocalDeg: number;
       let forearmLocalDeg: number;
-      if (fLen3D > 1e-6 && fProj2D > fLen3D * 0.08) {
-        const targetForearmWorldDeg = Math.atan2(fDy, fDx) * RAD_TO_DEG;
-        const inheritedForearmDeg = restForearmDeg + chestWorldRollDeg + upperLocalDeg;
-        const rawForearmDelta = targetForearmWorldDeg - inheritedForearmDeg;
-        forearmLocalDeg = unwrapAngleNear(prevForearm, rawForearmDelta);
-        forearmLocalDeg = clamp(forearmLocalDeg, -175, 175);
+      let nextPrevUpper: number;
+      let nextPrevForearm: number;
+
+      if (rigSafeLimits && cal) {
+        const hasValidU2d = uLen3D > 1e-6 && uProj2D > uLen3D * 0.08;
+        const targetUpperWorldDeg = hasValidU2d ? Math.atan2(uDy, uDx) * RAD_TO_DEG : cal.refUpperDeg;
+        let rawUpperUnwrapped: number;
+        if (hasValidU2d) {
+          const rawUpperDelta = targetUpperWorldDeg - cal.refUpperDeg - chestWorldRollDeg;
+          rawUpperUnwrapped = clamp(unwrapAngleNear(prevUpper, rawUpperDelta), -175, 175);
+        } else {
+          rawUpperUnwrapped = f === 0 ? 0 : prevUpper;
+        }
+        nextPrevUpper = rawUpperUnwrapped;
+
+        // Smooth 3D forward-elevation lift coupling for forward-facing (+Z) waves
+        let signedUpper = rawUpperUnwrapped * sideSign;
+        if (uLen3D > 1e-6) {
+          const uUpRatio = -uDy / uLen3D;
+          const uFwdRatio = vecDot(u3, basis0.z) / uLen3D;
+          const uElev3dDeg = Math.asin(clamp(uUpRatio, -1, 1)) * RAD_TO_DEG;
+          const elevLiftDeg = Math.max(0, uElev3dDeg - cal.restElev3dDeg);
+          const fwdWeight = smoothstep(0.25, 0.75, uFwdRatio);
+          const elevWeight = smoothstep(-0.55, 0.05, uUpRatio);
+          const projWeight = smoothstep(0.9, 0.35, uProjRatio);
+          const liftCoupling = fwdWeight * elevWeight * projWeight;
+          if (liftCoupling > 0 && elevLiftDeg * 0.85 > signedUpper) {
+            signedUpper += (elevLiftDeg * 0.85 - signedUpper) * liftCoupling;
+          }
+        }
+
+        const upperSafeSigned = softClampSigned(
+          signedUpper,
+          -limits.upperNegLimit,
+          limits.upperPosLimit,
+          0.65
+        );
+        upperLocalDeg = upperSafeSigned * sideSign;
+
+        // 3D-guided anatomical elbow flexion with smooth frame-0 rest calibration fade
+        const restFade = cal.isRelaxedRest ? smoothstep(50, 8, Math.abs(signedUpper)) : 0;
+        const effRestRel2d =
+          cal.rigSignedRel2d + (cal.srcRestSignedRel2d - cal.rigSignedRel2d) * restFade;
+        const effRestBend3d = cal.restBend3dDeg * restFade;
+
+        let bend3dDeg = 0;
+        if (uLen3D > 1e-6 && fLen3D > 1e-6) {
+          const u3Norm = vecNorm(u3, [0, -1, 0]);
+          const f3Norm = vecNorm(f3, [0, -1, 0]);
+          bend3dDeg = Math.acos(clamp(vecDot(u3Norm, f3Norm), -1, 1)) * RAD_TO_DEG;
+        }
+        const safe3dTarget = softClampSigned(
+          bend3dDeg - effRestBend3d,
+          -limits.forearmNegLimit,
+          limits.forearmPosLimit,
+          0.72
+        );
+
+        let signedForearm = safe3dTarget;
+        if (hasValidU2d && fLen3D > 1e-6 && fProj2D > fLen3D * 0.08) {
+          const targetForearmWorldDeg = Math.atan2(fDy, fDx) * RAD_TO_DEG;
+          const signedRel2d = wrapAngleDeg(targetForearmWorldDeg - targetUpperWorldDeg) * sideSign;
+          const raw2dTarget = signedRel2d - effRestRel2d;
+          const safe2dTarget = softClampSigned(
+            raw2dTarget,
+            -limits.forearmNegLimit,
+            limits.forearmPosLimit,
+            0.72
+          );
+
+          // Blend cleanly to 3D flexion whenever foreshortened in Z, attempting backward
+          // hyperextension, or approaching the ±180° 2D atan2 branch seam.
+          const wProj = smoothstep(0.45, 0.78, fProjRatio) * smoothstep(0.2, 0.45, uProjRatio);
+          const wBack = smoothstep(-18, 12, raw2dTarget);
+          const wSeam = smoothstep(155, 100, signedRel2d);
+          const w2d = wProj * wBack * wSeam;
+          signedForearm = w2d * safe2dTarget + (1 - w2d) * safe3dTarget;
+        }
+
+        forearmLocalDeg = signedForearm * sideSign;
+        nextPrevForearm = forearmLocalDeg;
       } else {
-        forearmLocalDeg = f === 0 ? 0 : prevForearm;
+        if (uLen3D > 1e-6 && uProj2D > uLen3D * 0.08) {
+          const targetUpperWorldDeg = Math.atan2(uDy, uDx) * RAD_TO_DEG;
+          const rawUpperDelta = targetUpperWorldDeg - restUpperDeg - chestWorldRollDeg;
+          upperLocalDeg = unwrapAngleNear(prevUpper, rawUpperDelta);
+          upperLocalDeg = clamp(upperLocalDeg, -175, 175);
+        } else {
+          // Pointing nearly straight toward/away from camera: hold previous angle smoothly
+          upperLocalDeg = f === 0 ? 0 : prevUpper;
+        }
+        nextPrevUpper = upperLocalDeg;
+
+        // Forearm is a child of upper arm -> its inherited orientation is
+        // `restForearmDeg + chestWorldRollDeg + upperLocalDeg`.
+        // Computing exact residual delta guarantees ZERO double-rotation!
+        if (fLen3D > 1e-6 && fProj2D > fLen3D * 0.08) {
+          const targetForearmWorldDeg = Math.atan2(fDy, fDx) * RAD_TO_DEG;
+          const inheritedForearmDeg = restForearmDeg + chestWorldRollDeg + upperLocalDeg;
+          const rawForearmDelta = targetForearmWorldDeg - inheritedForearmDeg;
+          forearmLocalDeg = unwrapAngleNear(prevForearm, rawForearmDelta);
+          forearmLocalDeg = clamp(forearmLocalDeg, -175, 175);
+        } else {
+          forearmLocalDeg = f === 0 ? 0 : prevForearm;
+        }
+        nextPrevForearm = forearmLocalDeg;
       }
 
       // Compensate parent upper-arm isotropic scale so forearm achieves exact world foreshortening
@@ -1961,7 +2298,7 @@ export function retargetSkeletonToMotionClip(
         }
       }
 
-      return { upper: upperLocalDeg, forearm: forearmLocalDeg };
+      return { upper: nextPrevUpper, forearm: nextPrevForearm };
     };
 
     if (hasRightArm) {
@@ -1975,7 +2312,9 @@ export function retargetSkeletonToMotionClip(
         restArmR.forearmDeg,
         prevUpperR,
         prevForearmR,
-        armR
+        armR,
+        armLimitsR,
+        armCalR
       );
       prevUpperR = nextR.upper;
       prevForearmR = nextR.forearm;
@@ -1992,7 +2331,9 @@ export function retargetSkeletonToMotionClip(
         restArmL.forearmDeg,
         prevUpperL,
         prevForearmL,
-        armL
+        armL,
+        armLimitsL,
+        armCalL
       );
       prevUpperL = nextL.upper;
       prevForearmL = nextL.forearm;
